@@ -19,6 +19,10 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::TryLockError;
+use std::time::Duration;
+use std::time::Instant;
 
 use anki_io::create_dir_all;
 use axum::extract::DefaultBodyLimit;
@@ -51,16 +55,22 @@ use crate::sync::response::SyncResponse;
 pub use crate::sync::http_server::media_sidecar::SidecarMediaEntry;
 pub use crate::sync::http_server::media_sidecar::SidecarStoredMedia;
 
+/// One user's state behind its own lock. `None` until first use; the first
+/// request to take the lock builds the `User` (which may call storage).
+type UserSlot = Arc<Mutex<Option<User>>>;
+
+/// How long a request waits for another request of the same user before giving
+/// up with 503 (Anki clients retry). Kept under the client's 30 s stall timeout.
+const USER_LOCK_TIMEOUT: Duration = Duration::from_secs(25);
+const USER_LOCK_POLL: Duration = Duration::from_millis(10);
+
 pub struct SimpleServer {
-    state: Mutex<SimpleServerInner>,
+    /// email->slot. The map lock is held only to look up or insert a slot,
+    /// never across storage I/O (anki-cloud-sync#43).
+    users: Mutex<HashMap<String, UserSlot>>,
     base_folder: PathBuf,
     auth: Arc<dyn AuthProvider>,
     backend_resolver: Arc<dyn BackendResolver>,
-}
-
-pub struct SimpleServerInner {
-    /// hkey->user
-    users: HashMap<String, User>,
 }
 
 #[derive(serde::Deserialize, Debug)]
@@ -112,74 +122,24 @@ pub fn derive_hkey(user_and_pass: &str) -> String {
     hex::encode(sha1_of_data(user_and_pass.as_bytes()))
 }
 
-impl SimpleServerInner {
-    fn ensure_user(
-        &mut self,
-        hkey: &str,
-        email: &str,
-        base_folder: &Path,
-        backend_resolver: Arc<dyn BackendResolver>,
-    ) -> HttpResult<()> {
-        if self.users.contains_key(hkey) {
-            return Ok(());
-        }
-        // Evict any stale entry for the same user (e.g., after password reset with a new hkey).
-        self.users.retain(|_, u| u.name != email);
-        let folder = base_folder.join(email);
-        create_dir_all(&folder).or_internal_err("create user folder")?;
-        media_bridge::fetch_media_index_if_missing(&backend_resolver, email, &folder)?;
-        let media = ServerMediaManager::new(&folder).or_internal_err("open media")?;
-        self.users.insert(
-            hkey.to_string(),
-            User {
-                name: email.to_string(),
-
-                col: None,
-                sync_state: None,
-                media,
-                folder,
-                backend_resolver,
-            },
-        );
-        Ok(())
-    }
-
-    /// Find or create a User entry by email for sidecar (internal API) requests.
-    pub(super) fn get_or_create_sidecar_user<'a>(
-        &'a mut self,
-        email: &str,
-        base_folder: &Path,
-        backend_resolver: Arc<dyn BackendResolver>,
-    ) -> HttpResult<&'a mut User> {
-        let existing_hkey = self
-            .users
-            .iter()
-            .find(|(_, u)| u.name == email)
-            .map(|(k, _)| k.clone());
-
-        if let Some(hkey) = existing_hkey {
-            return Ok(self.users.get_mut(&hkey).unwrap());
-        }
-
-        let sidecar_hkey = format!("sidecar:{email}");
-        let folder = base_folder.join(email);
-        create_dir_all(&folder).or_internal_err("create user folder")?;
-        media_bridge::fetch_media_index_if_missing(&backend_resolver, email, &folder)?;
-        let media = ServerMediaManager::new(&folder).or_internal_err("open media")?;
-        self.users.insert(
-            sidecar_hkey.clone(),
-            User {
-                name: email.to_string(),
-
-                col: None,
-                sync_state: None,
-                media,
-                folder,
-                backend_resolver,
-            },
-        );
-        Ok(self.users.get_mut(&sidecar_hkey).unwrap())
-    }
+/// Build the in-memory `User` for `email`. May call storage (media index fetch).
+fn build_user(
+    email: &str,
+    base_folder: &Path,
+    backend_resolver: Arc<dyn BackendResolver>,
+) -> HttpResult<User> {
+    let folder = base_folder.join(email);
+    create_dir_all(&folder).or_internal_err("create user folder")?;
+    media_bridge::fetch_media_index_if_missing(&backend_resolver, email, &folder)?;
+    let media = ServerMediaManager::new(&folder).or_internal_err("open media")?;
+    Ok(User {
+        name: email.to_string(),
+        col: None,
+        sync_state: None,
+        media,
+        folder,
+        backend_resolver,
+    })
 }
 
 /// Opaque handle exposing collection operations to sidecar (internal API) code.
@@ -259,21 +219,35 @@ impl SimpleServer {
     {
         let email = self.auth.lookup_by_hkey(&req.sync_key).or_forbidden("invalid hkey")?;
 
-        let mut state = self.state.lock().unwrap();
-        state.ensure_user(
-            &req.sync_key,
-            &email,
-            &self.base_folder,
-            Arc::clone(&self.backend_resolver),
-        )?;
-        let user = state
-            .users
-            .get_mut(&req.sync_key)
-            .or_forbidden("invalid hkey")?;
-        Span::current().record("uid", &user.name);
-        Span::current().record("client", &req.client_version);
-        Span::current().record("session", &req.session_key);
-        op(user, req)
+        self.with_user_locked(&email, |user| {
+            Span::current().record("uid", &user.name);
+            Span::current().record("client", &req.client_version);
+            Span::current().record("session", &req.session_key);
+            op(user, req)
+        })
+    }
+
+    /// Run `op` with exclusive access to `email`'s user. Other users are not
+    /// affected; requests for the same user are serialized, waiting up to
+    /// `USER_LOCK_TIMEOUT` before failing with 503.
+    fn with_user_locked<R>(
+        &self,
+        email: &str,
+        op: impl FnOnce(&mut User) -> HttpResult<R>,
+    ) -> HttpResult<R> {
+        let slot = {
+            let mut users = self.users.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(users.entry(email.to_string()).or_default())
+        };
+        let mut guard = lock_with_timeout(&slot)?;
+        if guard.is_none() {
+            *guard = Some(build_user(
+                email,
+                &self.base_folder,
+                Arc::clone(&self.backend_resolver),
+            )?);
+        }
+        op(guard.as_mut().unwrap())
     }
 
     pub(in crate::sync) async fn get_host_key(
@@ -295,13 +269,8 @@ impl SimpleServer {
             .authenticate(&request.username, &request.password)
             .or_forbidden("invalid user/pass")?;
 
-        let mut state = self.state.lock().unwrap();
-        state.ensure_user(
-            &hkey,
-            &email,
-            &self.base_folder,
-            Arc::clone(&self.backend_resolver),
-        )?;
+        // Build the user now so storage problems show up at login.
+        self.with_user_locked(&email, |_| Ok(()))?;
         SyncResponse::try_from_obj(HostKeyResponse { key: hkey })
     }
 
@@ -324,16 +293,12 @@ impl SimpleServer {
     where
         F: FnOnce(&mut SidecarUserHandle<'_>) -> HttpResult<R>,
     {
-        let mut state = self.state.lock().unwrap();
-        let user = state.get_or_create_sidecar_user(
-            email,
-            &self.base_folder,
-            Arc::clone(&self.backend_resolver),
-        )?;
-        if user.sync_state.is_some() {
-            return None.or_conflict("sync in progress, try again later")?;
-        }
-        op(&mut SidecarUserHandle { user })
+        self.with_user_locked(email, |user| {
+            if user.sync_state.is_some() {
+                return None.or_conflict("sync in progress, try again later")?;
+            }
+            op(&mut SidecarUserHandle { user })
+        })
     }
 
     pub fn base_folder(&self) -> &Path {
@@ -353,9 +318,7 @@ impl SimpleServer {
         backend_resolver: Arc<dyn BackendResolver>,
     ) -> error::Result<Self, Whatever> {
         Ok(SimpleServer {
-            state: Mutex::new(SimpleServerInner {
-                users: Default::default(),
-            }),
+            users: Default::default(),
             base_folder: base_folder.to_path_buf(),
             auth,
             backend_resolver,
@@ -393,4 +356,165 @@ impl SimpleServer {
     }
 }
 
+fn lock_with_timeout(slot: &UserSlot) -> HttpResult<MutexGuard<'_, Option<User>>> {
+    let deadline = Instant::now() + USER_LOCK_TIMEOUT;
+    loop {
+        match slot.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(poisoned)) => {
+                // A request panicked mid-operation: its collection/sync state can't be
+                // trusted. Drop it so the next lock rebuilds the user from storage.
+                let mut guard = poisoned.into_inner();
+                *guard = None;
+                slot.clear_poison();
+                return Ok(guard);
+            }
+            Err(TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return None.or_http_err(
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        "another request for this user is still running",
+                    );
+                }
+                std::thread::sleep(USER_LOCK_POLL);
+            }
+        }
+    }
+}
+
 pub type ServerFuture = Pin<Box<dyn Future<Output = error::Result<(), std::io::Error>> + Send>>;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc::channel;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use sync_platform_api::AuthProvider;
+    use sync_platform_api::BackendResolver;
+    use sync_platform_api::StorageBackend;
+
+    use super::SimpleServer;
+
+    struct NoAuth;
+    impl AuthProvider for NoAuth {
+        fn authenticate(&self, _: &str, _: &str) -> anyhow::Result<(String, String)> {
+            anyhow::bail!("unused")
+        }
+        fn lookup_by_hkey(&self, _: &str) -> anyhow::Result<String> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    struct NoopBackend;
+    impl StorageBackend for NoopBackend {
+        fn fetch(&self, _: &str, _: &std::path::Path) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn commit(&self, _: &str, _: &std::path::Path) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct NoopResolver;
+    impl BackendResolver for NoopResolver {
+        fn resolve_for_user(&self, _: &str) -> anyhow::Result<Box<dyn StorageBackend>> {
+            Ok(Box::new(NoopBackend))
+        }
+    }
+
+    fn server(dir: &std::path::Path) -> Arc<SimpleServer> {
+        Arc::new(SimpleServer::new(dir, Arc::new(NoAuth), Arc::new(NoopResolver)).unwrap())
+    }
+
+    #[test]
+    fn a_blocked_request_for_one_user_does_not_delay_another_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(dir.path());
+        let (entered_tx, entered_rx) = channel();
+        let (release_tx, release_rx) = channel::<()>();
+
+        let a = {
+            let server = Arc::clone(&server);
+            thread::spawn(move || {
+                server
+                    .with_user_locked("a@example.com", |_| {
+                        entered_tx.send(()).unwrap();
+                        // A "slow storage call": holds a's lock until released.
+                        release_rx.recv().unwrap();
+                        Ok(())
+                    })
+                    .unwrap();
+            })
+        };
+        entered_rx.recv().unwrap();
+
+        let start = Instant::now();
+        server
+            .with_user_locked("b@example.com", |u| {
+                assert_eq!(u.name, "b@example.com");
+                Ok(())
+            })
+            .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        release_tx.send(()).unwrap();
+        a.join().unwrap();
+    }
+
+    #[test]
+    fn requests_for_the_same_user_stay_serialized() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(dir.path());
+        let inside = Arc::new(AtomicUsize::new(0));
+        let max_inside = Arc::new(AtomicUsize::new(0));
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let (server, inside, max_inside) = (
+                    Arc::clone(&server),
+                    Arc::clone(&inside),
+                    Arc::clone(&max_inside),
+                );
+                thread::spawn(move || {
+                    server
+                        .with_user_locked("a@example.com", |_| {
+                            let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
+                            max_inside.fetch_max(now, Ordering::SeqCst);
+                            thread::sleep(Duration::from_millis(20));
+                            inside.fetch_sub(1, Ordering::SeqCst);
+                            Ok(())
+                        })
+                        .unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(max_inside.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_panicked_request_does_not_break_the_user_for_later_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(dir.path());
+        let s = Arc::clone(&server);
+        let _ = thread::spawn(move || {
+            let _ = s.with_user_locked("a@example.com", |_| -> super::HttpResult<()> {
+                panic!("boom")
+            });
+        })
+        .join();
+        server
+            .with_user_locked("a@example.com", |u| {
+                assert!(u.col.is_none() && u.sync_state.is_none());
+                Ok(())
+            })
+            .unwrap();
+    }
+}
