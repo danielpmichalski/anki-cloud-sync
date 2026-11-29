@@ -1,7 +1,21 @@
 # anki-cloud-sync
 
-Stateless Anki sync server backed by user-owned cloud storage (Google Drive, Dropbox, S3).
+Anki sync server backed by user-owned cloud storage (Google Drive today; the design is provider-neutral).
 Fork of [`ankitects/anki@26.09.4`](https://github.com/ankitects/anki/tree/26.09.4) rslib, AGPLv3.
+
+## How the server stays correct: the storage-cache state machine
+
+Cloud storage is the source of truth. The server keeps a per-user local copy of the collection and
+`media.db` as a **cache** of it, and everything that can go wrong (storage changed behind the
+server's back, a push failed, the process restarted, storage was emptied) is decided by one
+state machine: `absent`, `clean`, `dirty`, `stale`, `conflict`. Storage wins, except when the local
+copy is ahead and unchanged in storage, in which case it is pushed.
+
+- **Spec (authoritative):** [`docs/state-machines/storage-cache.machine.json`](docs/state-machines/storage-cache.machine.json) (XState), with a generated [diagram](docs/state-machines/storage-cache.mmd)
+- **Reasoning:** [ADR-0015](docs/decisions/0015-treat-the-local-working-copy-as-a-validated-cache-of-storage.md)
+- **Check:** `node scripts/fsm.mjs check` (runs in CI)
+
+Read these before changing anything that opens, commits, fetches or deletes a user's files.
 
 ## What's in here?
 

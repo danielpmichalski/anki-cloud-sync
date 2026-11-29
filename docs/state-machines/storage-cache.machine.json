@@ -1,0 +1,390 @@
+{
+  "id": "storageCache",
+  "description": "Relationship between one server-side working copy file and the same file in cloud storage. One instance per user and per file kind (collection, mediaIndex). Authoritative: update this file first, run `node scripts/fsm.mjs check`, then change the code. See docs/decisions/0015.",
+  "initial": "absent",
+  "context": { "recordedToken": null },
+  "states": {
+    "absent": {
+      "description": "No local file. Nothing recorded.",
+      "meta": {
+        "id": "sc.absent",
+        "cases": [["none", "missing"], ["none", "t1"], ["none", "t2"]],
+        "ignores": {
+          "BEGIN_WRITE": "no handle can be open; every open starts with ENTER",
+          "LOCAL_COMMIT": "no write in progress",
+          "ROLLBACK": "no write in progress",
+          "PUSH_OK": "no push in flight",
+          "PUSH_FAILED": "no push in flight",
+          "FETCH_OK": "no fetch in flight",
+          "FETCH_FAILED": "no fetch in flight"
+        }
+      },
+      "on": {
+        "ENTER": [
+          {
+            "target": "clean",
+            "guard": "storageSame",
+            "description": "Storage has none either: start empty. The empty file is created when the handle is opened.",
+            "meta": { "id": "sc.absent.enter.empty" }
+          },
+          {
+            "target": "stale",
+            "guard": "storageMoved",
+            "description": "Storage has a file: fetch it.",
+            "meta": { "id": "sc.absent.enter.fetch" }
+          }
+        ]
+      }
+    },
+
+    "clean": {
+      "description": "Local equals what storage had at the recorded token. A handle may be open and idle.",
+      "meta": {
+        "id": "sc.clean",
+        "cases": [["none", "missing"], ["none", "t1"], ["none", "t2"], ["t1", "missing"], ["t1", "t1"], ["t1", "t2"]],
+        "ignores": {
+          "LOCAL_COMMIT": "no write in progress",
+          "ROLLBACK": "no write in progress (abort of a read-only session)",
+          "PUSH_OK": "no push in flight",
+          "PUSH_FAILED": "no push in flight",
+          "FETCH_OK": "no fetch in flight",
+          "FETCH_FAILED": "no fetch in flight"
+        }
+      },
+      "on": {
+        "ENTER": [
+          {
+            "target": "clean",
+            "guard": "storageSame",
+            "description": "Storage unchanged: keep the open handle. Only the metadata call was made.",
+            "meta": { "id": "sc.clean.enter.same" }
+          },
+          {
+            "target": "stale",
+            "guard": "storageMoved",
+            "actions": ["dropHandle"],
+            "description": "Storage changed behind our back and local has no changes: storage wins.",
+            "meta": { "id": "sc.clean.enter.moved" }
+          },
+          {
+            "target": "absent",
+            "guard": "storageGone",
+            "actions": ["dropHandle", "removeLocalFiles", "clearState"],
+            "description": "File deleted in storage and local has no changes: storage wins, remove local.",
+            "meta": { "id": "sc.clean.enter.gone" }
+          }
+        ],
+        "BEGIN_WRITE": [
+          {
+            "target": "writing",
+            "actions": ["markDirty"],
+            "description": "First change is about to be applied. The dirty marker is persisted before it.",
+            "meta": { "id": "sc.clean.beginWrite" }
+          }
+        ]
+      }
+    },
+
+    "writing": {
+      "description": "Changes are being applied in an open transaction (a sync session or a REST/MCP operation). Not yet durable in the local file.",
+      "meta": {
+        "id": "sc.writing",
+        "ignores": {
+          "ENTER": "inside a unit of work storage is not validated; a new unit of work first ends this one with ROLLBACK",
+          "BEGIN_WRITE": "already writing",
+          "PUSH_OK": "no push in flight",
+          "PUSH_FAILED": "no push in flight",
+          "FETCH_OK": "no fetch in flight",
+          "FETCH_FAILED": "no fetch in flight"
+        }
+      },
+      "on": {
+        "LOCAL_COMMIT": [
+          {
+            "target": "dirty",
+            "actions": ["checkpoint", "pushLocal"],
+            "description": "Changes are durable in the local file (WAL checkpointed); push to storage right away.",
+            "meta": { "id": "sc.writing.localCommit" }
+          }
+        ],
+        "ROLLBACK": [
+          {
+            "target": "clean",
+            "actions": ["dropHandle", "clearDirty"],
+            "description": "Session aborted or failed: the transaction is dropped, the local file is unchanged.",
+            "meta": { "id": "sc.writing.rollback" }
+          }
+        ]
+      }
+    },
+
+    "dirty": {
+      "description": "Local is ahead of storage: changes committed locally but not pushed (push failed, or the process stopped before it finished). Survives a restart through the dirty marker.",
+      "meta": {
+        "id": "sc.dirty",
+        "cases": [["none", "missing"], ["none", "t1"], ["none", "t2"], ["t1", "missing"], ["t1", "t1"], ["t1", "t2"]],
+        "ignores": {
+          "BEGIN_WRITE": "no new writes while dirty: the push must succeed first, otherwise the request fails",
+          "LOCAL_COMMIT": "no write in progress",
+          "ROLLBACK": "nothing to roll back, the changes are already committed locally",
+          "FETCH_OK": "no fetch in flight",
+          "FETCH_FAILED": "no fetch in flight"
+        }
+      },
+      "on": {
+        "PUSH_OK": [
+          {
+            "target": "clean",
+            "actions": ["recordToken", "clearDirty"],
+            "description": "Storage now holds the local file.",
+            "meta": { "id": "sc.dirty.pushOk" }
+          }
+        ],
+        "PUSH_FAILED": [
+          {
+            "target": "dirty",
+            "actions": ["logError"],
+            "description": "Stay dirty. The next ENTER retries.",
+            "meta": { "id": "sc.dirty.pushFailed" }
+          }
+        ],
+        "ENTER": [
+          {
+            "target": "dirty",
+            "guard": "storageSame",
+            "actions": ["pushLocal"],
+            "description": "Storage did not move: local is simply ahead, push it. This is the only case where local overrides storage.",
+            "meta": { "id": "sc.dirty.enter.same" }
+          },
+          {
+            "target": "conflict",
+            "guard": "storageMoved",
+            "description": "Both sides changed.",
+            "meta": { "id": "sc.dirty.enter.moved" }
+          },
+          {
+            "target": "conflict",
+            "guard": "storageGone",
+            "description": "Storage deleted the file while local is ahead.",
+            "meta": { "id": "sc.dirty.enter.gone" }
+          }
+        ]
+      }
+    },
+
+    "stale": {
+      "description": "Storage differs from what we recorded and local has no unpushed changes: refetch pending or in flight.",
+      "entry": ["fetchStorage"],
+      "meta": {
+        "id": "sc.stale",
+        "cases": [["none", "missing"], ["none", "t1"], ["none", "t2"], ["t1", "missing"], ["t1", "t1"], ["t1", "t2"]],
+        "ignores": {
+          "BEGIN_WRITE": "no writes before the refetch is done",
+          "LOCAL_COMMIT": "no write in progress",
+          "ROLLBACK": "no write in progress",
+          "PUSH_OK": "no push in flight",
+          "PUSH_FAILED": "no push in flight"
+        }
+      },
+      "on": {
+        "FETCH_OK": [
+          {
+            "target": "clean",
+            "actions": ["recordToken", "clearDirty"],
+            "description": "Local replaced by the stored file, token recorded.",
+            "meta": { "id": "sc.stale.fetchOk" }
+          }
+        ],
+        "FETCH_FAILED": [
+          {
+            "target": "stale",
+            "actions": ["logError"],
+            "description": "Stay stale. The next ENTER retries. The old local file is never half-replaced.",
+            "meta": { "id": "sc.stale.fetchFailed" }
+          }
+        ],
+        "ENTER": [
+          {
+            "target": "clean",
+            "guard": "storageSame",
+            "description": "Storage is back to what we recorded (or still empty): nothing to fetch.",
+            "meta": { "id": "sc.stale.enter.same" }
+          },
+          {
+            "target": "stale",
+            "guard": "storageMoved",
+            "reenter": true,
+            "description": "Retry the fetch.",
+            "meta": { "id": "sc.stale.enter.moved" }
+          },
+          {
+            "target": "absent",
+            "guard": "storageGone",
+            "actions": ["removeLocalFiles", "clearState"],
+            "description": "Storage deleted the file meanwhile.",
+            "meta": { "id": "sc.stale.enter.gone" }
+          }
+        ]
+      }
+    },
+
+    "conflict": {
+      "description": "Transient. Local is ahead and storage also moved or was deleted. Storage wins; the local file is kept aside first.",
+      "meta": {
+        "id": "sc.conflict",
+        "transient": true,
+        "cases": [["none", "t1"], ["none", "t2"], ["t1", "missing"], ["t1", "t2"]],
+        "ignores": {
+          "ENTER": "transient",
+          "BEGIN_WRITE": "transient",
+          "LOCAL_COMMIT": "transient",
+          "ROLLBACK": "transient",
+          "PUSH_OK": "transient",
+          "PUSH_FAILED": "transient",
+          "FETCH_OK": "transient",
+          "FETCH_FAILED": "transient"
+        }
+      },
+      "always": [
+        {
+          "target": "absent",
+          "guard": "storageGone",
+          "actions": ["keepConflictCopy", "removeLocalFiles", "clearState"],
+          "description": "Storage has nothing: keep the local file as a conflict copy, start over.",
+          "meta": { "id": "sc.conflict.gone" }
+        },
+        {
+          "target": "stale",
+          "guard": "storageMoved",
+          "actions": ["keepConflictCopy"],
+          "description": "Keep the local file as a conflict copy, then refetch from storage.",
+          "meta": { "id": "sc.conflict.moved" }
+        }
+      ]
+    }
+  },
+
+  "meta": {
+    "version": 1,
+    "instances": ["collection", "mediaIndex"],
+    "storageContract": "Backend-neutral. StorageBackend gets collection_version(user) and media_index_version(user), each returning Option<VersionToken> (None = no such file), and supports_versions() (default false). The token is opaque and compared for equality only; it must change whenever the content changes. Examples: Google Drive md5Checksum/headRevisionId, Dropbox content_hash/rev, OneDrive eTag, S3 ETag/versionId. fetch and commit are unchanged. A backend without versions (local disk, where working copy and storage are the same files) never leaves clean.",
+    "recovery": "After a restart the state is derived from disk: absent if there is no local file and no state file; dirty if the state file says dirty; clean otherwise. A dirty marker left by a crashed write re-pushes identical content, which is harmless.",
+    "events": {
+      "ENTER": {
+        "description": "A unit of work starts and the handle is idle: sync meta, full upload/download, REST/MCP operation, media begin. Carries the observation (exists, token) from one metadata call.",
+        "entryPoints": [
+          { "impl": "rslib/src/sync/http_server/handlers.rs#meta" },
+          { "impl": "rslib/src/sync/http_server/handlers.rs#upload" },
+          { "impl": "rslib/src/sync/http_server/handlers.rs#download" },
+          { "impl": "rslib/src/sync/http_server/handlers.rs#begin" },
+          { "impl": "rslib/src/sync/http_server/user.rs#with_col_and_commit" }
+        ],
+        "status": "planned"
+      },
+      "BEGIN_WRITE": { "description": "The first change of a unit of work is about to be applied.", "status": "planned" },
+      "LOCAL_COMMIT": { "description": "The changes are durable in the local file.", "status": "planned" },
+      "ROLLBACK": { "description": "The unit of work was aborted or failed; its transaction is dropped.", "impl": "rslib/src/sync/http_server/user.rs#abort_stateful_sync_if_active", "status": "partial" },
+      "PUSH_OK": { "description": "Storage accepted the local file.", "status": "planned" },
+      "PUSH_FAILED": { "description": "Pushing to storage failed.", "status": "planned" },
+      "FETCH_OK": { "description": "The stored file was downloaded and replaced the local one.", "status": "planned" },
+      "FETCH_FAILED": { "description": "Downloading failed; the local file is untouched.", "status": "planned" }
+    },
+    "cases": {
+      "description": "Reachable (recorded token, storage observation) pairs. 'none' = nothing recorded; 'missing' = storage has no file; t1 = the recorded token, t2 = another token.",
+      "recorded": ["none", "t1"],
+      "storage": ["missing", "t1", "t2"]
+    },
+    "guards": {
+      "storageSame": {
+        "description": "Storage still has what we recorded (including: nothing recorded and nothing there).",
+        "matches": [["none", "missing"], ["t1", "t1"]]
+      },
+      "storageGone": {
+        "description": "We recorded a file and storage no longer has it.",
+        "matches": [["t1", "missing"]]
+      },
+      "storageMoved": {
+        "description": "Storage has a file with a token other than the recorded one.",
+        "matches": [["none", "t1"], ["none", "t2"], ["t1", "t2"]]
+      }
+    },
+    "actions": {
+      "dropHandle": { "description": "Close the open collection/index and any session state, discarding an open transaction.", "impl": "rslib/src/sync/http_server/user.rs#abort_stateful_sync_if_active", "status": "partial" },
+      "removeLocalFiles": {
+        "description": "Delete the local file and its WAL/SHM/journal sidecars.",
+        "impl": { "collection": "sync-storage-backends/src/backends/google_drive.rs#fetch_async", "mediaIndex": "rslib/src/sync/http_server/media_bridge.rs#remove_db_files" },
+        "status": "partial",
+        "note": "The collection version lives in the Drive backend today (interim fix for #45); it moves to the backend-neutral layer, decided from the version check."
+      },
+      "clearState": { "description": "Forget the recorded token and the dirty flag.", "status": "planned" },
+      "markDirty": { "description": "Persist the dirty flag before the first change is applied.", "status": "planned" },
+      "clearDirty": { "description": "Persist dirty=false.", "status": "planned" },
+      "checkpoint": { "description": "Flush the WAL into the main file so the file alone holds the changes.", "impl": "rslib/src/sync/http_server/user.rs#commit_open_col", "status": "implemented" },
+      "pushLocal": {
+        "description": "Upload the local file to storage. Reports PUSH_OK or PUSH_FAILED.",
+        "impl": { "collection": "rslib/src/sync/http_server/user.rs#commit_open_col", "mediaIndex": "rslib/src/sync/http_server/media_bridge.rs#commit_media_index" },
+        "status": "implemented"
+      },
+      "fetchStorage": {
+        "description": "Download the stored file next to the local one and replace it atomically. Reports FETCH_OK or FETCH_FAILED.",
+        "impl": { "collection": "rslib/src/sync/http_server/user.rs#open_collection", "mediaIndex": "rslib/src/sync/http_server/media_bridge.rs#refresh_media_index" },
+        "status": "implemented"
+      },
+      "recordToken": { "description": "Persist the storage token seen at the last fetch or push.", "status": "planned" },
+      "keepConflictCopy": { "description": "Rename the local file to <name>.conflict-<timestamp> and log loudly.", "status": "planned" },
+      "logError": { "description": "Log the failure with the user and file kind.", "status": "planned" }
+    },
+    "invariants": [
+      {
+        "id": "inv.storageWins",
+        "text": "Local overrides storage only in dirty with an unchanged token (sc.dirty.pushOk path). Dirty never goes to absent or stale directly.",
+        "check": { "type": "forbid", "from": "dirty", "to": ["absent", "stale"] }
+      },
+      {
+        "id": "inv.dirtyLeavesOnlyByPush",
+        "text": "The only way from dirty to clean is a successful push.",
+        "check": { "type": "forbid", "from": "dirty", "to": ["clean"], "exceptIds": ["sc.dirty.pushOk"] }
+      },
+      {
+        "id": "inv.writeOnlyFromClean",
+        "text": "A write starts only from clean: no write while dirty, stale or absent.",
+        "check": { "type": "onlyFrom", "target": "writing", "from": ["clean"] }
+      },
+      {
+        "id": "inv.markerBeforeChange",
+        "text": "The dirty marker is persisted before the first change is applied.",
+        "check": { "type": "requireAction", "where": { "to": "writing" }, "action": "markDirty" }
+      },
+      {
+        "id": "inv.conflictKeepsCopy",
+        "text": "Nothing is deleted or replaced after a conflict before the local file is kept aside.",
+        "check": { "type": "requireAction", "where": { "from": "conflict" }, "action": "keepConflictCopy" }
+      },
+      {
+        "id": "inv.noDestroyWithoutResolvingLocal",
+        "text": "Local files are removed only from clean, stale or conflict, never from dirty or writing.",
+        "check": { "type": "requireStateForAction", "action": "removeLocalFiles", "fromStates": ["clean", "stale", "conflict"] }
+      },
+      {
+        "id": "inv.sameIsFree",
+        "text": "An unchanged token costs only the metadata call: no I/O actions, and the open handle is kept.",
+        "check": { "type": "noActions", "ids": ["sc.clean.enter.same"] }
+      },
+      {
+        "id": "inv.noValidationInsideAUnitOfWork",
+        "text": "While writing, ENTER is ignored: storage is validated only when the handle is idle.",
+        "check": { "type": "ignores", "state": "writing", "event": "ENTER" }
+      },
+      {
+        "id": "inv.recoverable",
+        "text": "The state after a restart is derivable from disk alone (state file and local files). Nothing lives only in memory.",
+        "check": null
+      },
+      {
+        "id": "inv.singleOwner",
+        "text": "One process owns a user's working copy at a time (ADR-0013). Enforcement across instances is tracked separately.",
+        "check": null
+      }
+    ]
+  }
+}

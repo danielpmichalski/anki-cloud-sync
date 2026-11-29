@@ -110,6 +110,12 @@ fork script wipes it, so **save it before upgrading and re-apply it after**. Pas
 
 ## 4. Architecture
 
+> **Read first: the storage-cache state machine.** Cloud storage is the source of truth; the server's
+> per-user local copy (collection, `media.db`, `media/`) is a cache with defined states (`absent`, `clean`,
+> `dirty`, `stale`, `conflict`). Any change to code that opens, commits, fetches, pushes or deletes a user's
+> files must follow `docs/state-machines/storage-cache.machine.json` (authoritative) and ADR-0015, and must
+> pass `node scripts/fsm.mjs check`. It is provider-neutral: do not add per-backend logic for it.
+
 ### 4.1 Platform-API Traits (`sync-platform-api`)
 
 These three traits are the **only interface** between upstream rslib and any deployment target.
@@ -355,8 +361,8 @@ and links in its own `sync-platform-cloud` crate (DB auth + OAuth token exchange
 
 ## 10. Key Design Principles
 
-1. **Never store deck data.** Collections pass through (temp file during sync), uploaded to user's cloud storage, then deleted locally.
-2. **Stateless per request.** No in-memory state that can't be re-derived from auth/storage config. Safe for restart and horizontal scale.
+1. **Cloud storage is the source of truth.** The local per-user copy is a cache governed by the storage-cache state machine (principle 9, ADR-0015); it must never outlive or overwrite newer storage state.
+2. **Re-derivable state.** In-memory and on-disk per-user state must be re-derivable from auth/storage config, or recorded so a restart recovers it (`state.json`). One instance owns a user at a time (ADR-0013).
 3. **`sync-platform-api` is the stable external contract.** External deployment targets (`anki-cloud`, `anki-cloud-android`) implement `AuthProvider`, `BackendResolver`, and `StorageBackend`. This repo has zero knowledge
    of any DB schema, JNI, or Android specifics.
 4. **Custom crates are thin adapters.** They translate between the upstream rslib interfaces and external systems. Keep them small.
@@ -368,6 +374,11 @@ and links in its own `sync-platform-cloud` crate (DB auth + OAuth token exchange
    repeats the values (`sidecar.rs` body limit, and in `anki-cloud`: REST error messages, upload page, OpenAPI
    text, tests). When you change a type or a cap, run `grep -rn MEDIA-LIMITS anki-cloud anki-cloud-sync` and update
    every place. Add the marker to any new code that repeats these values.
+
+9. **State machines are specs.** `docs/state-machines/*.machine.json` (XState) is authoritative for how the
+   local copy follows cloud storage (ADR-0015); this is the core correctness spec of the server. Update the JSON first, run `node scripts/fsm.mjs check`
+   (validates states, guards, invariants and links to code, and fails if the generated `.mmd` is stale; fix with
+   `node scripts/fsm.mjs mermaid --write`), then change the code. Do not edit the `.mmd` by hand.
 
 ---
 
