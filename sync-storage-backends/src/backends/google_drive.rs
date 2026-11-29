@@ -458,8 +458,21 @@ impl GoogleDriveBackend {
 
     async fn fetch_async(&self, user: &str, dest: &Path) -> Result<()> {
         let folder_id = self.root_folder_id(user).await?;
-        if let Some(file_id) = self.find_collection_file(&folder_id).await? {
-            self.download_database(&file_id, dest, true).await?;
+        match self.find_collection_file(&folder_id).await? {
+            Some(file_id) => self.download_database(&file_id, dest, true).await?,
+            // Storage is the source of truth: a local copy must not resurrect a collection
+            // that is not there (and would be uploaded again on the next commit).
+            None => {
+                for suffix in ["", "-wal", "-shm", "-journal"] {
+                    let mut stale = dest.as_os_str().to_owned();
+                    stale.push(suffix);
+                    match fs::remove_file(PathBuf::from(stale)).await {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -799,7 +812,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_fetch_without_remote_collection_keeps_local_files() {
+    async fn test_fetch_without_remote_collection_removes_local_files() {
         let mock_server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/drive/v3/files"))
@@ -815,15 +828,17 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("collection.anki2");
-        std::fs::write(dir.path().join("collection.anki2-wal"), b"keep").unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            std::fs::write(dir.path().join(format!("collection.anki2{suffix}")), b"stale").unwrap();
+        }
 
-        // Nothing is downloaded when Drive has no collection, so nothing is replaced either.
+        // Drive is the source of truth: a stale local collection must not resurrect.
         backend(&mock_server)
             .fetch_async("test-user-empty", &dest)
             .await
             .unwrap();
 
-        assert!(dir.path().join("collection.anki2-wal").exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]

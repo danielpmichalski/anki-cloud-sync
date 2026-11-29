@@ -122,7 +122,7 @@ pub fn derive_hkey(user_and_pass: &str) -> String {
     hex::encode(sha1_of_data(user_and_pass.as_bytes()))
 }
 
-/// Build the in-memory `User` for `email`. May call storage (media index fetch).
+/// Build the in-memory `User` for `email`. May call storage (media index refresh).
 fn build_user(
     email: &str,
     base_folder: &Path,
@@ -130,7 +130,7 @@ fn build_user(
 ) -> HttpResult<User> {
     let folder = base_folder.join(email);
     create_dir_all(&folder).or_internal_err("create user folder")?;
-    media_bridge::fetch_media_index_if_missing(&backend_resolver, email, &folder)?;
+    media_bridge::refresh_media_index(&backend_resolver, email, &folder)?;
     let media = ServerMediaManager::new(&folder).or_internal_err("open media")?;
     Ok(User {
         name: email.to_string(),
