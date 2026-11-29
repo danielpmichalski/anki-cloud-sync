@@ -31,6 +31,9 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
+      - name: State machine specs
+        run: node scripts/fsm.mjs check
+
       - name: Build
         run: cargo build --bin anki-sync-server
 
