@@ -2,12 +2,38 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
+pub mod storage_cache;
+
+pub use storage_cache::VersionToken;
+
 pub trait StorageBackend: Send + Sync {
     /// Download the user's collection to `dest` before sync begins.
     fn fetch(&self, user: &str, dest: &Path) -> Result<()>;
 
     /// Upload the user's collection from `src` after sync completes.
     fn commit(&self, user: &str, src: &Path) -> Result<()>;
+
+    // ---- Versions (optional) ------------------------------------------------------------
+    //
+    // Backends that return `true` from `supports_versions` let the server validate its local
+    // working copy against storage (ADR-0015). A backend without versions never leaves the
+    // clean state, which is correct for local disk (working copy and storage are the same
+    // files). Both calls are read-only metadata lookups.
+
+    /// Whether `collection_version` and `media_index_version` are implemented.
+    fn supports_versions(&self) -> bool {
+        false
+    }
+
+    /// Version token of the stored collection, or `None` if storage has no collection.
+    fn collection_version(&self, _user: &str) -> Result<Option<VersionToken>> {
+        Ok(None)
+    }
+
+    /// Version token of the stored media index, or `None` if storage has none.
+    fn media_index_version(&self, _user: &str) -> Result<Option<VersionToken>> {
+        Ok(None)
+    }
 
     // ---- Media (optional) ---------------------------------------------------------------
     //

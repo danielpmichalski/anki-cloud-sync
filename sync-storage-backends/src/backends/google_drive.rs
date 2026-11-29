@@ -9,7 +9,7 @@ use futures::stream::{self, StreamExt};
 use reqwest::header::{HeaderMap, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Client, RequestBuilder, Response};
 use serde_json::{json, Value};
-use sync_platform_api::StorageBackend;
+use sync_platform_api::{StorageBackend, VersionToken};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 
@@ -249,6 +249,37 @@ impl GoogleDriveBackend {
             .and_then(|f| f.get("id"))
             .and_then(|id| id.as_str())
             .map(str::to_string))
+    }
+
+    /// Version token of the file `name` in `folder_id`, or `None` if it does not exist (a trashed
+    /// file counts as missing, like everywhere else here). The token is the content `md5Checksum`
+    /// Drive keeps for binary files; if it is ever absent, `modifiedTime` and `size` stand in, so a
+    /// change still moves the token.
+    async fn find_child_version(&self, folder_id: &str, name: &str) -> Result<Option<VersionToken>> {
+        let query = format!(
+            "'{folder_id}' in parents and name='{}' and trashed=false",
+            q_escape(name)
+        );
+        let files = self
+            .list(&query, "files(id,md5Checksum,modifiedTime,size)")
+            .await?;
+        Ok(files.first().map(|f| {
+            let text = |key: &str| f.get(key).and_then(|v| v.as_str()).unwrap_or("");
+            match f.get("md5Checksum").and_then(|v| v.as_str()) {
+                Some(md5) => VersionToken(format!("md5:{md5}")),
+                None => VersionToken(format!("mt:{}:{}", text("modifiedTime"), text("size"))),
+            }
+        }))
+    }
+
+    async fn collection_version_async(&self, user: &str) -> Result<Option<VersionToken>> {
+        let folder_id = self.root_folder_id(user).await?;
+        self.find_child_version(&folder_id, COLLECTION_FILE_NAME).await
+    }
+
+    async fn media_index_version_async(&self, user: &str) -> Result<Option<VersionToken>> {
+        let folder_id = self.root_folder_id(user).await?;
+        self.find_child_version(&folder_id, MEDIA_INDEX_FILE_NAME).await
     }
 
     async fn find_collection_file(&self, folder_id: &str) -> Result<Option<String>> {
@@ -598,6 +629,18 @@ impl StorageBackend for GoogleDriveBackend {
         self.run(user, self.commit_async(user, src))
     }
 
+    fn supports_versions(&self) -> bool {
+        true
+    }
+
+    fn collection_version(&self, user: &str) -> Result<Option<VersionToken>> {
+        self.run(user, self.collection_version_async(user))
+    }
+
+    fn media_index_version(&self, user: &str) -> Result<Option<VersionToken>> {
+        self.run(user, self.media_index_version_async(user))
+    }
+
     fn supports_media(&self) -> bool {
         true
     }
@@ -679,6 +722,58 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(file_id, Some("file-456".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_version_is_the_md5_checksum() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files"))
+            .and(query_param("fields", "files(id,md5Checksum,modifiedTime,size)"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "files": [{ "id": "f1", "md5Checksum": "abc123", "modifiedTime": "2026-11-29T10:00:00Z", "size": "10" }]
+            })))
+            .mount(&server)
+            .await;
+        let version = backend(&server)
+            .find_child_version("folder-1", COLLECTION_FILE_NAME)
+            .await
+            .unwrap();
+        assert_eq!(version, Some(VersionToken("md5:abc123".into())));
+    }
+
+    #[tokio::test]
+    async fn test_version_falls_back_to_modified_time_and_size() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "files": [{ "id": "f1", "modifiedTime": "2026-11-29T10:00:00Z", "size": "10" }]
+            })))
+            .mount(&server)
+            .await;
+        let version = backend(&server)
+            .find_child_version("folder-1", COLLECTION_FILE_NAME)
+            .await
+            .unwrap();
+        assert_eq!(version, Some(VersionToken("mt:2026-11-29T10:00:00Z:10".into())));
+    }
+
+    #[tokio::test]
+    async fn test_version_of_a_missing_or_trashed_file_is_none() {
+        let server = MockServer::start().await;
+        // the query excludes trashed files, so Drive returns nothing for them
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files"))
+            .and(wiremock::matchers::query_param_contains("q", "trashed=false"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "files": [] })))
+            .mount(&server)
+            .await;
+        let version = backend(&server)
+            .find_child_version("folder-1", COLLECTION_FILE_NAME)
+            .await
+            .unwrap();
+        assert_eq!(version, None);
     }
 
     #[tokio::test]
