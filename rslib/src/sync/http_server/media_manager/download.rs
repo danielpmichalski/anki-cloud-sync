@@ -7,6 +7,7 @@ use std::io::ErrorKind;
 use anki_io::FileIoSnafu;
 use anki_io::FileOp;
 use snafu::ResultExt;
+use tracing::warn;
 
 use crate::sync::error::HttpResult;
 use crate::sync::error::OrHttpErr;
@@ -32,10 +33,13 @@ impl ServerMediaManager {
                     self.db
                         .forget_missing_file(entry)
                         .or_internal_err("forget missing")?;
-                    None.or_conflict(format!(
-                        "requested a file that doesn't exist: {}",
-                        entry.nfc_filename
-                    ))?;
+                    // One file missing in storage must not fail the whole batch (a 409 makes
+                    // the client report "only one copy of Anki can sync"). The entry is
+                    // forgotten above, so the client doesn't ask for it again.
+                    warn!(
+                        file = entry.nfc_filename,
+                        "requested media file is missing, skipping"
+                    );
                 }
                 Err(err) => Err(err)
                     .context(FileIoSnafu {

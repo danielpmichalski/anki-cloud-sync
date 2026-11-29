@@ -5,7 +5,7 @@
 //   - after an upload it pushes every change since a watermark to the storage backend, then
 //     uploads `media.db` and removes the local copies;
 //   - before a download it fetches the requested files from the storage backend;
-//   - at startup it fetches `media.db` if there is no local copy.
+//   - at startup it replaces `media.db` with the stored copy (unless it has unpushed changes).
 // Backends that don't support media (`supports_media() == false`) are left on the upstream
 // disk behaviour, so every hook is a no-op for them.
 //
@@ -38,27 +38,66 @@ const PUSH_WINDOW: usize = 20;
 /// next call. Anki clients time out HTTP requests after about 30 s.
 const PUSH_BUDGET: Duration = Duration::from_secs(8);
 
-/// Fetch `media.db` from storage if there is no local copy. Must run before the media database
-/// is opened, and fails hard: starting from an empty index would later overwrite the real one.
-pub(super) fn fetch_media_index_if_missing(
+/// Make the local `media.db` follow storage. Must run before the media database is opened, and
+/// fails hard: starting from an empty index would later overwrite the real one.
+///
+/// Storage is the source of truth, so a local copy is replaced by the stored one (or removed
+/// when storage has none). The one exception is a copy with changes not yet pushed (a failed
+/// push); replacing it would forget files that exist only on this disk.
+pub(super) fn refresh_media_index(
     resolver: &Arc<dyn BackendResolver>,
     email: &str,
     folder: &Path,
 ) -> HttpResult<()> {
     let local = folder.join(MEDIA_DB_FILE);
-    if local.exists() {
-        return Ok(());
-    }
     let backend = resolver
         .resolve_for_user(email)
         .or_internal_err("resolve storage backend")?;
     if !backend.supports_media() {
         return Ok(());
     }
+    if local.exists() {
+        if has_unpushed_changes(&local) {
+            info!("local media index has unpushed changes, keeping it");
+            return Ok(());
+        }
+        remove_db_files(&local).or_internal_err("remove stale media index")?;
+    }
     let found = backend
         .media_index_fetch(email, &local)
         .or_internal_err("fetch media index from storage")?;
     info!(found, "media index fetched from storage");
+    Ok(())
+}
+
+/// True if the index has media changes above its push watermark. Anything unreadable counts as
+/// "nothing to lose".
+fn has_unpushed_changes(db: &Path) -> bool {
+    let check = || -> rusqlite::Result<bool> {
+        let conn =
+            rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let max_usn: i32 =
+            conn.query_row("SELECT COALESCE(MAX(usn), 0) FROM media", [], |r| r.get(0))?;
+        let synced: i32 = conn
+            .query_row("SELECT synced_usn FROM drive_sync WHERE id = 0", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0);
+        Ok(max_usn > synced)
+    };
+    check().unwrap_or(false)
+}
+
+fn remove_db_files(db: &Path) -> std::io::Result<()> {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut path = db.as_os_str().to_owned();
+        path.push(suffix);
+        match std::fs::remove_file(PathBuf::from(path)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
     Ok(())
 }
 
@@ -327,7 +366,7 @@ pub(super) mod tests {
 
     pub(in crate::sync::http_server) fn new_user(cloud: &Arc<Cloud>, folder: &Path) -> User {
         let resolver: Arc<dyn BackendResolver> = Arc::new(FakeResolver(Arc::clone(cloud)));
-        fetch_media_index_if_missing(&resolver, "u@example.com", folder).unwrap();
+        refresh_media_index(&resolver, "u@example.com", folder).unwrap();
         User {
             name: "u@example.com".into(),
             col: None,
@@ -482,5 +521,91 @@ pub(super) mod tests {
         };
         upload(&mut user, vec![("a.png", Some("AAA"))]).unwrap();
         assert!(local_media(dir.path()).contains("a.png"));
+    }
+
+    fn refresh(cloud: &Arc<Cloud>, folder: &Path) {
+        let resolver: Arc<dyn BackendResolver> = Arc::new(FakeResolver(Arc::clone(cloud)));
+        refresh_media_index(&resolver, "u@example.com", folder).unwrap();
+    }
+
+    #[test]
+    fn local_media_index_follows_storage() {
+        let cloud = Arc::new(Cloud::default());
+        let dir = tempfile::tempdir().unwrap();
+        let mut user = new_user(&cloud, dir.path());
+        upload(&mut user, vec![("a.png", Some("AAA"))]).unwrap();
+        drop(user);
+
+        // Storage still has the index: a refresh keeps the same content.
+        refresh(&cloud, dir.path());
+        assert_eq!(
+            ServerMediaManager::new(dir.path())
+                .unwrap()
+                .last_usn()
+                .unwrap()
+                .0,
+            1
+        );
+
+        // Storage was emptied: the stale local index must not survive.
+        *cloud.index.lock().unwrap() = None;
+        cloud.files.lock().unwrap().clear();
+        refresh(&cloud, dir.path());
+        assert!(!dir.path().join(MEDIA_DB_FILE).exists());
+        assert_eq!(
+            ServerMediaManager::new(dir.path())
+                .unwrap()
+                .last_usn()
+                .unwrap()
+                .0,
+            0
+        );
+    }
+
+    #[test]
+    fn local_media_index_with_unpushed_changes_is_kept() {
+        let cloud = Arc::new(Cloud::default());
+        let dir = tempfile::tempdir().unwrap();
+        let mut user = new_user(&cloud, dir.path());
+        cloud.fail_puts.store(true, Ordering::SeqCst);
+        assert!(upload(&mut user, vec![("a.png", Some("AAA"))]).is_err());
+        drop(user);
+
+        refresh(&cloud, dir.path());
+        assert_eq!(
+            ServerMediaManager::new(dir.path())
+                .unwrap()
+                .last_usn()
+                .unwrap()
+                .0,
+            1
+        );
+        assert!(local_media(dir.path()).contains("a.png"));
+    }
+
+    #[test]
+    fn media_missing_in_storage_does_not_fail_the_download() {
+        let cloud = Arc::new(Cloud::default());
+        let dir = tempfile::tempdir().unwrap();
+        let mut user = new_user(&cloud, dir.path());
+        upload(
+            &mut user,
+            vec![("a.png", Some("AAA")), ("b.png", Some("BBB"))],
+        )
+        .unwrap();
+
+        // a.png was deleted in storage behind the index's back.
+        cloud.files.lock().unwrap().remove("a.png");
+        let files = vec!["a.png".to_string(), "b.png".to_string()];
+        let fetched = user.fetch_media_from_storage(&files).unwrap();
+        assert_eq!(fetched, vec!["b.png".to_string()]);
+        assert!(user.media.zip_files_for_download(files).is_ok());
+        // The dangling entry is forgotten: it is gone from the index, so a client following the
+        // changes list is not sent after it again.
+        assert!(user
+            .media
+            .db
+            .get_entries_for_download(&["a.png".to_string()])
+            .is_err());
     }
 }
