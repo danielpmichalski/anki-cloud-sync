@@ -5,9 +5,15 @@
 //! that record. The machine is defined in `docs/state-machines/storage-cache.machine.json`,
 //! which is authoritative; the conformance test at the bottom fails if the two drift apart.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
+use std::io::Write;
 use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::OnceLock;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -17,6 +23,29 @@ use serde::Serialize;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct VersionToken(pub String);
+
+/// Opaque, backend-specific id of a stored file (Drive `fileId`, Dropbox `id`, S3 key + version,
+/// ...). Recorded so later calls address the file directly and not by name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct FileId(pub String);
+
+/// A file as storage reported it after a fetch or push.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredFile {
+    pub id: Option<FileId>,
+    /// `None` = unknown: the next ENTER sees "moved" and refetches.
+    pub token: Option<VersionToken>,
+}
+
+impl StoredFile {
+    pub fn unknown() -> Self {
+        StoredFile {
+            id: None,
+            token: None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -34,12 +63,18 @@ pub type Observation = Option<VersionToken>;
 pub enum Event {
     /// A unit of work starts and the handle is idle. Carries the storage observation.
     Enter(Observation),
+    /// The storage lookup at ENTER failed. Fail the request, change nothing.
+    EnterFailed,
     BeginWrite,
     LocalCommit,
     Rollback,
-    PushOk,
+    /// Storage accepted the file. Carries the token from the upload response (`None` =
+    /// unknown, which forces a refetch at the next ENTER).
+    PushOk(Observation),
     PushFailed,
-    FetchOk,
+    /// The stored file replaced the local one. Carries the token read *before* the download
+    /// (`None` = unknown or changed meanwhile, which forces a refetch at the next ENTER).
+    FetchOk(Observation),
     FetchFailed,
 }
 
@@ -104,16 +139,24 @@ fn compare(recorded: Option<&VersionToken>, seen: &Observation) -> Storage {
     }
 }
 
+/// Transitions marked `reenter` in the machine file: the entry action runs again.
+fn reenter(id: &str) -> bool {
+    id == "sc.stale.enter.moved"
+}
+
 /// `Some` of the transition for `event` in `state`, or `None` when the machine ignores it
 /// there. `recorded` is the token recorded at the last fetch or push.
 pub fn step(state: State, recorded: Option<&VersionToken>, event: &Event) -> Option<Step> {
     use Action::*;
     use State::*;
 
+    // `fetchStorage` is the entry action of stale: it runs when stale is entered from another
+    // state, or re-entered on purpose (`reenter`). A plain self-transition (FETCH_FAILED,
+    // ENTER_FAILED) does not run it, so a failed fetch never loops.
     let go = |id, to, actions: &[Action]| {
         let mut all = actions.to_vec();
-        if to == Stale {
-            all.push(FetchStorage); // entry action of stale
+        if to == Stale && (state != Stale || reenter(id)) {
+            all.push(FetchStorage);
         }
         Some(Step {
             ids: vec![id],
@@ -139,6 +182,10 @@ pub fn step(state: State, recorded: Option<&VersionToken>, event: &Event) -> Opt
                 &[DropHandle, RemoveLocalFiles, ClearState],
             ),
         },
+        (Clean, Event::EnterFailed) => go("sc.clean.enterFailed", Clean, &[LogError]),
+        (Absent, Event::EnterFailed) => go("sc.absent.enterFailed", Absent, &[LogError]),
+        (Dirty, Event::EnterFailed) => go("sc.dirty.enterFailed", Dirty, &[LogError]),
+        (Stale, Event::EnterFailed) => go("sc.stale.enterFailed", Stale, &[LogError]),
         (Clean, Event::BeginWrite) => go("sc.clean.beginWrite", Writing, &[MarkDirty]),
 
         (Writing, Event::LocalCommit) => {
@@ -146,7 +193,7 @@ pub fn step(state: State, recorded: Option<&VersionToken>, event: &Event) -> Opt
         }
         (Writing, Event::Rollback) => go("sc.writing.rollback", Clean, &[DropHandle, ClearDirty]),
 
-        (Dirty, Event::PushOk) => go("sc.dirty.pushOk", Clean, &[RecordToken, ClearDirty]),
+        (Dirty, Event::PushOk(_)) => go("sc.dirty.pushOk", Clean, &[RecordToken, ClearDirty]),
         (Dirty, Event::PushFailed) => go("sc.dirty.pushFailed", Dirty, &[LogError]),
         (Dirty, Event::Enter(seen)) => match compare(recorded, seen) {
             Storage::Same => go("sc.dirty.enter.same", Dirty, &[PushLocal]),
@@ -154,7 +201,7 @@ pub fn step(state: State, recorded: Option<&VersionToken>, event: &Event) -> Opt
             Storage::Moved => Some(Step {
                 ids: vec!["sc.dirty.enter.moved", "sc.conflict.moved"],
                 to: Stale,
-                actions: vec![KeepConflictCopy, FetchStorage],
+                actions: vec![KeepConflictCopy, ClearDirty, FetchStorage],
             }),
             Storage::Gone => Some(Step {
                 ids: vec!["sc.dirty.enter.gone", "sc.conflict.gone"],
@@ -163,7 +210,7 @@ pub fn step(state: State, recorded: Option<&VersionToken>, event: &Event) -> Opt
             }),
         },
 
-        (Stale, Event::FetchOk) => go("sc.stale.fetchOk", Clean, &[RecordToken, ClearDirty]),
+        (Stale, Event::FetchOk(_)) => go("sc.stale.fetchOk", Clean, &[RecordToken, ClearDirty]),
         (Stale, Event::FetchFailed) => go("sc.stale.fetchFailed", Stale, &[LogError]),
         (Stale, Event::Enter(seen)) => match compare(recorded, seen) {
             Storage::Same => go("sc.stale.enter.same", Clean, &[]),
@@ -182,45 +229,167 @@ pub fn step(state: State, recorded: Option<&VersionToken>, event: &Event) -> Opt
 /// What is persisted per file kind (collection, media index) in the user's `state.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
-    /// Token seen at the last fetch or push.
+    /// Token seen at the last fetch or push. `None` = unknown: the next ENTER refetches.
     pub token: Option<VersionToken>,
+    /// Storage id of the file (Drive `fileId`), so updates go by id and not by name.
+    #[serde(default)]
+    pub file_id: Option<FileId>,
     /// Set before the first local change, cleared after a successful push.
     pub dirty: bool,
 }
 
-/// The state after a restart, derived from disk alone: dirty if the record says so, absent if
-/// there is no local file and nothing recorded, clean otherwise.
-pub fn recover(local_file_exists: bool, record: &Record) -> State {
-    if record.dirty {
-        State::Dirty
-    } else if !local_file_exists && record.token.is_none() {
-        State::Absent
-    } else {
-        State::Clean
+impl Record {
+    /// Apply the persisted effects of a step: `markDirty`, `clearDirty`, `recordToken`,
+    /// `clearState`. `event` supplies the token for `recordToken`; `file_id` is what the
+    /// backend reported for the file, if known.
+    pub fn apply(&mut self, step: &Step, event: &Event, file_id: Option<FileId>) {
+        for action in &step.actions {
+            match action {
+                Action::MarkDirty => self.dirty = true,
+                Action::ClearDirty => self.dirty = false,
+                Action::ClearState => *self = Record::default(),
+                Action::RecordToken => {
+                    if let Event::PushOk(t) | Event::FetchOk(t) = event {
+                        self.token = t.clone();
+                        if file_id.is_some() {
+                            self.file_id = file_id.clone();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 }
 
-impl Record {
-    /// Read a record. A missing file is the default (nothing recorded); an unreadable one is
-    /// an error rather than a silent reset, because it may hold a dirty flag.
-    pub fn load(path: &Path) -> io::Result<Record> {
+/// The result of [`recover`]: the state after a restart, what to do first, and whether to
+/// warn loudly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recovery {
+    pub state: State,
+    pub actions: Vec<Action>,
+    pub warning: Option<&'static str>,
+}
+
+/// The state after a restart. The disk decides whether a file exists; the first storage
+/// observation is used only where the record cannot say (see `meta.recovery` in the machine
+/// file).
+pub fn recover(local_file_exists: bool, record: &Record, storage: &Observation) -> Recovery {
+    let ok = |state, actions: &[Action]| Recovery {
+        state,
+        actions: actions.to_vec(),
+        warning: None,
+    };
+    if !local_file_exists {
+        // Whatever the record says, there is nothing to keep: drop it and refetch at ENTER.
+        let warning = record
+            .dirty
+            .then_some("dirty record but no local file: unpushed changes are lost");
+        return Recovery {
+            state: State::Absent,
+            actions: vec![Action::ClearState],
+            warning,
+        };
+    }
+    if record.dirty {
+        return ok(State::Dirty, &[]);
+    }
+    if record.token.is_some() {
+        return ok(State::Clean, &[]);
+    }
+    // A local file nobody recorded (copied before this machine existed, or the record was
+    // lost, or an empty start): storage wins if it has a file, otherwise keep ours and push.
+    match storage {
+        Some(_) => ok(State::Stale, &[Action::FetchStorage]),
+        None => Recovery {
+            state: State::Dirty,
+            actions: vec![Action::MarkDirty, Action::PushLocal],
+            warning: Some("local file with no record and none in storage: pushing it"),
+        },
+    }
+}
+
+/// The per-user `state.json`: one record per file kind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateFile {
+    pub version: u32,
+    pub collection: Record,
+    #[serde(rename = "mediaIndex")]
+    pub media_index: Record,
+}
+
+impl Default for StateFile {
+    fn default() -> Self {
+        StateFile {
+            version: STATE_FILE_VERSION,
+            collection: Record::default(),
+            media_index: Record::default(),
+        }
+    }
+}
+
+const STATE_FILE_VERSION: u32 = 1;
+
+/// One lock per state file path: the collection and the media index share the file.
+fn lock_for(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let mut map = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.entry(path.to_path_buf()).or_default().clone()
+}
+
+impl StateFile {
+    /// Read the file. Missing is the default (nothing recorded); unreadable, corrupt or from
+    /// a newer version is an error rather than a silent reset, because it may hold a dirty
+    /// flag.
+    pub fn load(path: &Path) -> io::Result<StateFile> {
         match fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Record::default()),
+            Ok(bytes) => {
+                let file: StateFile = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+                if file.version > STATE_FILE_VERSION {
+                    return Err(io::Error::other(format!(
+                        "state file version {} is newer than supported {STATE_FILE_VERSION}",
+                        file.version
+                    )));
+                }
+                Ok(file)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(StateFile::default()),
             Err(e) => Err(e),
         }
     }
 
-    /// Write the record atomically (temp file, then rename).
+    /// Write atomically: temp file, fsync, rename, fsync of the directory.
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
-        let tmp = std::path::PathBuf::from(tmp);
-        fs::write(
-            &tmp,
-            serde_json::to_vec_pretty(self).map_err(io::Error::other)?,
-        )?;
-        fs::rename(&tmp, path)
+        let tmp = PathBuf::from(tmp);
+        {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(&serde_json::to_vec_pretty(self).map_err(io::Error::other)?)?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, path)?;
+        if let Some(dir) = path.parent() {
+            // best effort: not every platform can open a directory
+            if let Ok(d) = fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+        Ok(())
+    }
+
+    /// Load, change and save under the per-user lock, so the collection and media index
+    /// records cannot overwrite each other.
+    pub fn update<R>(path: &Path, f: impl FnOnce(&mut StateFile) -> R) -> io::Result<R> {
+        let lock = lock_for(path);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut file = StateFile::load(path)?;
+        let out = f(&mut file);
+        file.save(path)?;
+        Ok(out)
     }
 }
 
@@ -307,7 +476,9 @@ mod tests {
             actions.extend(more_actions);
             return Some((ids, last, actions));
         }
-        if let Some(entry) = spec["states"][&target]["entry"].as_array() {
+        // xstate: entry actions run on entering from another state, or on `reenter`
+        let enters = node != target || t["reenter"].as_bool() == Some(true);
+        if let (true, Some(entry)) = (enters, spec["states"][&target]["entry"].as_array()) {
             actions.extend(entry.iter().map(|x| x.as_str().unwrap().to_string()));
         }
         Some((ids, target, actions))
@@ -319,9 +490,10 @@ mod tests {
             "BEGIN_WRITE" => Event::BeginWrite,
             "LOCAL_COMMIT" => Event::LocalCommit,
             "ROLLBACK" => Event::Rollback,
-            "PUSH_OK" => Event::PushOk,
+            "ENTER_FAILED" => Event::EnterFailed,
+            "PUSH_OK" => Event::PushOk(None),
             "PUSH_FAILED" => Event::PushFailed,
-            "FETCH_OK" => Event::FetchOk,
+            "FETCH_OK" => Event::FetchOk(None),
             "FETCH_FAILED" => Event::FetchFailed,
             other => panic!("unknown event {other} in the machine file"),
         }
@@ -342,6 +514,7 @@ mod tests {
             .collect();
         let events = [
             "ENTER",
+            "ENTER_FAILED",
             "BEGIN_WRITE",
             "LOCAL_COMMIT",
             "ROLLBACK",
@@ -398,6 +571,7 @@ mod tests {
         let mut seen = std::collections::BTreeSet::new();
         let events = [
             "ENTER",
+            "ENTER_FAILED",
             "BEGIN_WRITE",
             "LOCAL_COMMIT",
             "ROLLBACK",
@@ -448,7 +622,7 @@ mod tests {
         );
         let s = step(State::Writing, Some(&t1), &Event::LocalCommit).unwrap();
         assert_eq!(s.to, State::Dirty);
-        let s = step(State::Dirty, Some(&t1), &Event::PushOk).unwrap();
+        let s = step(State::Dirty, Some(&t1), &Event::PushOk(Some(tok("t2")))).unwrap();
         assert_eq!(
             (s.to, action_names(&s.actions)),
             (State::Clean, vec!["recordToken", "clearDirty"])
@@ -466,7 +640,7 @@ mod tests {
         assert_eq!(s.to, State::Stale);
         assert_eq!(
             action_names(&s.actions),
-            vec!["keepConflictCopy", "fetchStorage"]
+            vec!["keepConflictCopy", "clearDirty", "fetchStorage"]
         );
     }
 
@@ -485,38 +659,193 @@ mod tests {
     }
 
     #[test]
-    fn recovery_is_derived_from_disk() {
-        let dirty = Record {
-            token: Some(tok("t1")),
-            dirty: true,
-        };
-        let clean = Record {
-            token: Some(tok("t1")),
-            dirty: false,
-        };
-        assert_eq!(recover(true, &dirty), State::Dirty);
-        assert_eq!(recover(false, &Record::default()), State::Absent);
-        assert_eq!(recover(true, &clean), State::Clean);
-        // a local file with no record (a copy from before this machine): trust nothing
-        // recorded, so the first ENTER sees "moved" and storage wins
-        assert_eq!(recover(true, &Record::default()), State::Clean);
+    fn fetch_failed_never_triggers_another_fetch() {
+        let s = step(State::Stale, Some(&tok("t1")), &Event::FetchFailed).unwrap();
+        assert_eq!(
+            (s.to, action_names(&s.actions)),
+            (State::Stale, vec!["logError"])
+        );
+        let s = step(State::Stale, Some(&tok("t1")), &Event::EnterFailed).unwrap();
+        assert_eq!(
+            (s.to, action_names(&s.actions)),
+            (State::Stale, vec!["logError"])
+        );
+        // a real retry (ENTER, storage still moved) does fetch
+        let s = step(
+            State::Stale,
+            Some(&tok("t1")),
+            &Event::Enter(Some(tok("t2"))),
+        )
+        .unwrap();
+        assert_eq!(action_names(&s.actions), vec!["fetchStorage"]);
     }
 
     #[test]
-    fn record_round_trips_and_a_missing_file_is_the_default() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.json");
-        assert_eq!(Record::load(&path).unwrap(), Record::default());
-        let rec = Record {
-            token: Some(tok("abc")),
+    fn a_failed_lookup_changes_nothing_in_any_state() {
+        for (state, rec) in [
+            (State::Absent, None),
+            (State::Clean, Some(tok("t1"))),
+            (State::Dirty, Some(tok("t1"))),
+            (State::Stale, Some(tok("t1"))),
+        ] {
+            let s = step(state, rec.as_ref(), &Event::EnterFailed).unwrap();
+            assert_eq!(s.to, state);
+            assert_eq!(action_names(&s.actions), vec!["logError"]);
+        }
+        assert!(step(State::Writing, None, &Event::EnterFailed).is_none());
+    }
+
+    #[test]
+    fn a_conflict_clears_the_dirty_flag_after_keeping_the_copy() {
+        let mut rec = Record {
+            token: Some(tok("t1")),
+            file_id: Some(FileId("f".into())),
             dirty: true,
         };
-        rec.save(&path).unwrap();
-        assert_eq!(Record::load(&path).unwrap(), rec);
+        let ev = Event::Enter(Some(tok("t2")));
+        let s = step(State::Dirty, rec.token.as_ref(), &ev).unwrap();
+        rec.apply(&s, &ev, None);
+        assert!(
+            !rec.dirty,
+            "the renamed copy is not the working copy any more"
+        );
+        assert_eq!(s.to, State::Stale);
+        // storage deleted the file: everything forgotten
+        let mut rec = Record {
+            token: Some(tok("t1")),
+            file_id: Some(FileId("f".into())),
+            dirty: true,
+        };
+        let ev = Event::Enter(None);
+        let s = step(State::Dirty, rec.token.as_ref(), &ev).unwrap();
+        rec.apply(&s, &ev, None);
+        assert_eq!(rec, Record::default());
+    }
+
+    #[test]
+    fn events_carry_the_recorded_token() {
+        let mut rec = Record {
+            token: Some(tok("t1")),
+            file_id: None,
+            dirty: true,
+        };
+        let ev = Event::PushOk(Some(tok("t9")));
+        let s = step(State::Dirty, rec.token.as_ref(), &ev).unwrap();
+        rec.apply(&s, &ev, Some(FileId("f1".into())));
+        assert_eq!(
+            rec,
+            Record {
+                token: Some(tok("t9")),
+                file_id: Some(FileId("f1".into())),
+                dirty: false
+            }
+        );
+        // an unknown token is recorded as unknown: the next ENTER sees "moved" and refetches
+        let ev = Event::FetchOk(None);
+        let s = step(State::Stale, rec.token.as_ref(), &ev).unwrap();
+        rec.apply(&s, &ev, None);
+        assert_eq!(rec.token, None);
+        let s = step(
+            State::Clean,
+            rec.token.as_ref(),
+            &Event::Enter(Some(tok("t9"))),
+        )
+        .unwrap();
+        assert_eq!(s.to, State::Stale);
+    }
+
+    #[test]
+    fn recovery_lets_the_disk_decide() {
+        let tokened = Record {
+            token: Some(tok("t1")),
+            file_id: None,
+            dirty: false,
+        };
+        let dirty = Record {
+            dirty: true,
+            ..tokened.clone()
+        };
+        let sto = Some(tok("t1"));
+        // no local file: absent whatever the record says; a dirty record warns
+        let r = recover(false, &tokened, &sto);
+        assert_eq!(
+            (r.state, r.actions, r.warning),
+            (State::Absent, vec![Action::ClearState], None)
+        );
+        let r = recover(false, &dirty, &sto);
+        assert_eq!(r.state, State::Absent);
+        assert!(r.warning.is_some());
+        assert_eq!(
+            recover(false, &Record::default(), &None).state,
+            State::Absent
+        );
+        // local file with a record
+        assert_eq!(recover(true, &dirty, &sto).state, State::Dirty);
+        assert_eq!(recover(true, &tokened, &sto).state, State::Clean);
+        // local file, no record: storage has one -> storage wins
+        let r = recover(true, &Record::default(), &sto);
+        assert_eq!(
+            (r.state, r.actions),
+            (State::Stale, vec![Action::FetchStorage])
+        );
+        // local file, no record, storage has none -> keep and push, with a warning
+        let r = recover(true, &Record::default(), &None);
+        assert_eq!(r.state, State::Dirty);
+        assert_eq!(r.actions, vec![Action::MarkDirty, Action::PushLocal]);
+        assert!(r.warning.is_some());
+    }
+
+    #[test]
+    fn state_file_round_trips_and_a_missing_file_is_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        assert_eq!(StateFile::load(&path).unwrap(), StateFile::default());
+        let file = StateFile {
+            collection: Record {
+                token: Some(tok("abc")),
+                file_id: Some(FileId("id1".into())),
+                dirty: true,
+            },
+            ..StateFile::default()
+        };
+        file.save(&path).unwrap();
+        assert_eq!(StateFile::load(&path).unwrap(), file);
+        assert!(!dir.path().join("state.json.tmp").exists());
         fs::write(&path, b"{ not json").unwrap();
         assert!(
-            Record::load(&path).is_err(),
-            "a corrupt record must not read as a clean default"
+            StateFile::load(&path).is_err(),
+            "a corrupt file must not read as a clean default"
         );
+        fs::write(&path, br#"{"version":99,"collection":{"token":null,"dirty":false},"mediaIndex":{"token":null,"dirty":false}}"#).unwrap();
+        assert!(
+            StateFile::load(&path).is_err(),
+            "a newer version is refused"
+        );
+    }
+
+    #[test]
+    fn concurrent_updates_of_both_records_do_not_overwrite_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let handles: Vec<_> = (0..16)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    StateFile::update(&path, |f| {
+                        if i % 2 == 0 {
+                            f.collection.dirty = true;
+                        } else {
+                            f.media_index.dirty = true;
+                        }
+                    })
+                    .unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let f = StateFile::load(&path).unwrap();
+        assert!(f.collection.dirty && f.media_index.dirty);
     }
 }

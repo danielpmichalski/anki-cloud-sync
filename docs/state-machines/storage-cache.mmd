@@ -3,9 +3,11 @@ stateDiagram-v2
   [*] --> absent
   absent --> clean : ENTER [storageSame]
   absent --> stale : ENTER [storageMoved]
+  absent --> absent : ENTER_FAILED / logError
   clean --> clean : ENTER [storageSame]
   clean --> stale : ENTER [storageMoved] / dropHandle
   clean --> absent : ENTER [storageGone] / dropHandle, removeLocalFiles, clearState
+  clean --> clean : ENTER_FAILED / logError
   clean --> writing : BEGIN_WRITE / markDirty
   writing --> dirty : LOCAL_COMMIT / checkpoint, pushLocal
   writing --> clean : ROLLBACK / dropHandle, clearDirty
@@ -14,11 +16,13 @@ stateDiagram-v2
   dirty --> dirty : ENTER [storageSame] / pushLocal
   dirty --> conflict : ENTER [storageMoved]
   dirty --> conflict : ENTER [storageGone]
+  dirty --> dirty : ENTER_FAILED / logError
   stale --> clean : FETCH_OK / recordToken, clearDirty
   stale --> stale : FETCH_FAILED / logError
   stale --> clean : ENTER [storageSame]
   stale --> stale : ENTER [storageMoved]
   stale --> absent : ENTER [storageGone] / removeLocalFiles, clearState
+  stale --> stale : ENTER_FAILED / logError
   conflict --> absent : [storageGone] / keepConflictCopy, removeLocalFiles, clearState
-  conflict --> stale : [storageMoved] / keepConflictCopy
+  conflict --> stale : [storageMoved] / keepConflictCopy, clearDirty
   note right of conflict : transient

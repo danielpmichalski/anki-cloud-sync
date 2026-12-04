@@ -3500,6 +3500,7 @@ dependencies = [
  "sync-platform-api",
  "tempfile",
  "tokio",
+ "tracing",
  "wiremock",
 ]
 
