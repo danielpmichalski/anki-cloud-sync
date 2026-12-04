@@ -33,6 +33,14 @@
             "description": "Storage has a file: fetch it.",
             "meta": { "id": "sc.absent.enter.fetch" }
           }
+        ],
+        "ENTER_FAILED": [
+          {
+            "target": "absent",
+            "actions": ["logError"],
+            "description": "The storage lookup failed: fail the request, change nothing. We never act on a guess, so storage still wins once it can be read.",
+            "meta": { "id": "sc.absent.enterFailed" }
+          }
         ]
       }
     },
@@ -74,6 +82,14 @@
             "meta": { "id": "sc.clean.enter.gone" }
           }
         ],
+        "ENTER_FAILED": [
+          {
+            "target": "clean",
+            "actions": ["logError"],
+            "description": "The storage lookup failed: fail the request, change nothing. We never act on a guess, so storage still wins once it can be read.",
+            "meta": { "id": "sc.clean.enterFailed" }
+          }
+        ],
         "BEGIN_WRITE": [
           {
             "target": "writing",
@@ -91,6 +107,7 @@
         "id": "sc.writing",
         "ignores": {
           "ENTER": "inside a unit of work storage is not validated; a new unit of work first ends this one with ROLLBACK",
+          "ENTER_FAILED": "no validation is attempted inside a unit of work",
           "BEGIN_WRITE": "already writing",
           "PUSH_OK": "no push in flight",
           "PUSH_FAILED": "no push in flight",
@@ -168,6 +185,14 @@
             "description": "Storage deleted the file while local is ahead.",
             "meta": { "id": "sc.dirty.enter.gone" }
           }
+        ],
+        "ENTER_FAILED": [
+          {
+            "target": "dirty",
+            "actions": ["logError"],
+            "description": "The storage lookup failed: fail the request, change nothing. We never act on a guess, so storage still wins once it can be read.",
+            "meta": { "id": "sc.dirty.enterFailed" }
+          }
         ]
       }
     },
@@ -199,7 +224,7 @@
           {
             "target": "stale",
             "actions": ["logError"],
-            "description": "Stay stale. The next ENTER retries. The old local file is never half-replaced.",
+            "description": "Stay stale and fail the request. No immediate refetch (a self-transition does not re-run the entry action): the next ENTER retries; the client retries too. The old local file is never half-replaced.",
             "meta": { "id": "sc.stale.fetchFailed" }
           }
         ],
@@ -224,6 +249,14 @@
             "description": "Storage deleted the file meanwhile.",
             "meta": { "id": "sc.stale.enter.gone" }
           }
+        ],
+        "ENTER_FAILED": [
+          {
+            "target": "stale",
+            "actions": ["logError"],
+            "description": "The storage lookup failed: fail the request, change nothing. We never act on a guess, so storage still wins once it can be read.",
+            "meta": { "id": "sc.stale.enterFailed" }
+          }
         ]
       }
     },
@@ -236,6 +269,7 @@
         "cases": [["none", "t1"], ["none", "t2"], ["t1", "missing"], ["t1", "t2"]],
         "ignores": {
           "ENTER": "transient",
+          "ENTER_FAILED": "transient",
           "BEGIN_WRITE": "transient",
           "LOCAL_COMMIT": "transient",
           "ROLLBACK": "transient",
@@ -256,8 +290,8 @@
         {
           "target": "stale",
           "guard": "storageMoved",
-          "actions": ["keepConflictCopy"],
-          "description": "Keep the local file as a conflict copy, then refetch from storage.",
+          "actions": ["keepConflictCopy", "clearDirty"],
+          "description": "Keep the local file as a conflict copy (it is renamed, so the dirty flag no longer describes any file), then refetch from storage.",
           "meta": { "id": "sc.conflict.moved" }
         }
       ]
@@ -265,11 +299,13 @@
   },
 
   "meta": {
-    "version": 1,
+    "version": 2,
     "instances": ["collection", "mediaIndex"],
-    "storageContract": "Backend-neutral. StorageBackend gets collection_version(user) and media_index_version(user), each returning Option<VersionToken> (None = no such file), and supports_versions() (default false). The token is opaque and compared for equality only; it must change whenever the content changes. Examples: Google Drive md5Checksum/headRevisionId, Dropbox content_hash/rev, OneDrive eTag, S3 ETag/versionId. fetch and commit are unchanged. A backend without versions (local disk, where working copy and storage are the same files) never leaves clean.",
-    "recovery": "After a restart the state is derived from disk: absent if there is no local file and no state file; dirty if the state file says dirty; clean otherwise. A dirty marker left by a crashed write re-pushes identical content, which is harmless.",
+    "storageContract": "Backend-neutral. StorageBackend gets collection_version(user) and media_index_version(user), each returning Result<Option<VersionToken>> (Ok(None) = no such file, Err = lookup failed, which is ENTER_FAILED), and supports_versions() (default false). A lookup has no side effects: it never creates folders or files. The token is opaque and compared for equality only; it must change whenever the content changes. Examples: Google Drive md5Checksum, Dropbox content_hash/rev, OneDrive eTag, S3 ETag/versionId. A false 'changed' is safe (a refetch, or a spurious conflict copy); a false 'same' is silent staleness and is not allowed. So a backend that cannot produce a content token must return a token that never equals a recorded one (forcing a refetch), never a time or size based guess (Drive: a missing md5Checksum). Tokens come from the same call that moved the bytes: the push token from the upload response, the fetch token read before the download (and compared with one read after: if they differ, the file changed during the download and the before token is recorded, so the next ENTER refetches). fetch and commit keep their meaning. A backend without versions (local disk, where working copy and storage are the same files) never leaves clean.",
+    "stateFile": "One state.json per user next to the cached files: {version, collection: Record, mediaIndex: Record}. A Record is {token, fileId, dirty}: the token seen at the last fetch or push, the storage file id (so updates go by id, not by name) and the dirty flag. Written atomically (temp file, fsync, rename, fsync of the directory) under a short per-user lock. An unreadable or newer-version file is an error, never a silent reset, because it may hold a dirty flag.",
+    "recovery": "After a restart the disk decides whether a file exists, and the first storage observation is used where the record cannot. (1) No local file: absent, whatever the record says; the record is dropped and the file refetched at the next ENTER. A dirty record with no local file logs a loud warning (local changes are gone). (2) Local file and a dirty record: dirty (re-push; identical content is harmless). (3) Local file and a record with a token, not dirty: clean (the first ENTER validates it). (4) Local file and no record: if storage has a file, storage wins (stale, refetch); if storage has none, keep the local file and push it (dirty) with a warning. This may resurrect a file that was deleted in storage on purpose; accepted, because losing the only copy is worse. An unreadable state file is an error, not a reset.",
     "events": {
+      "ENTER_FAILED": { "description": "The storage version lookup at ENTER failed (network, auth, quota). The request fails and the state is unchanged (fail closed).", "status": "planned" },
       "ENTER": {
         "description": "A unit of work starts and the handle is idle: sync meta, full upload/download, REST/MCP operation, media begin. Carries the observation (exists, token) from one metadata call.",
         "entryPoints": [
@@ -284,9 +320,9 @@
       "BEGIN_WRITE": { "description": "The first change of a unit of work is about to be applied.", "status": "planned" },
       "LOCAL_COMMIT": { "description": "The changes are durable in the local file.", "status": "planned" },
       "ROLLBACK": { "description": "The unit of work was aborted or failed; its transaction is dropped.", "impl": "rslib/src/sync/http_server/user.rs#abort_stateful_sync_if_active", "status": "partial" },
-      "PUSH_OK": { "description": "Storage accepted the local file.", "status": "planned" },
+      "PUSH_OK": { "description": "Storage accepted the local file. Carries the token the upload response reported (None = unknown, which forces a refetch at the next ENTER).", "status": "planned" },
       "PUSH_FAILED": { "description": "Pushing to storage failed.", "status": "planned" },
-      "FETCH_OK": { "description": "The stored file was downloaded and replaced the local one.", "status": "planned" },
+      "FETCH_OK": { "description": "The stored file was downloaded and replaced the local one. Carries the token read before the download (None = unknown or changed during the download, which forces a refetch at the next ENTER).", "status": "planned" },
       "FETCH_FAILED": { "description": "Downloading failed; the local file is untouched.", "status": "planned" }
     },
     "cases": {
@@ -330,8 +366,8 @@
         "impl": { "collection": "rslib/src/sync/http_server/user.rs#open_collection", "mediaIndex": "rslib/src/sync/http_server/media_bridge.rs#refresh_media_index" },
         "status": "implemented"
       },
-      "recordToken": { "description": "Persist the storage token seen at the last fetch or push.", "status": "planned" },
-      "keepConflictCopy": { "description": "Rename the local file to <name>.conflict-<timestamp> and log loudly.", "status": "planned" },
+      "recordToken": { "description": "Persist the token carried by the PUSH_OK/FETCH_OK event (and the storage file id).", "status": "planned" },
+      "keepConflictCopy": { "description": "Rename the local file to <name>.conflict-<timestamp> and log loudly. The caller then clears the dirty flag (clearDirty), because the renamed file is no longer the working copy.", "status": "planned" },
       "logError": { "description": "Log the failure with the user and file kind.", "status": "planned" }
     },
     "invariants": [

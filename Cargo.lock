@@ -3482,6 +3482,9 @@ name = "sync-platform-api"
 version = "26.9.4"
 dependencies = [
  "anyhow",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -3497,6 +3500,7 @@ dependencies = [
  "sync-platform-api",
  "tempfile",
  "tokio",
+ "tracing",
  "wiremock",
 ]
 

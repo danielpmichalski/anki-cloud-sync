@@ -9,7 +9,7 @@ use futures::stream::{self, StreamExt};
 use reqwest::header::{HeaderMap, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Client, RequestBuilder, Response};
 use serde_json::{json, Value};
-use sync_platform_api::StorageBackend;
+use sync_platform_api::{FileId, StorageBackend, StoredFile, VersionToken};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 
@@ -17,6 +17,8 @@ const COLLECTION_FILE_NAME: &str = "collection.anki2";
 const MEDIA_INDEX_FILE_NAME: &str = "media.db";
 const MEDIA_FOLDER_NAME: &str = "collection.media";
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+/// What an upload response reports: the file id and the content checksum of what was stored.
+const UPLOAD_FIELDS: &str = "id,md5Checksum";
 const DRIVE_FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
 const DRIVE_UPLOAD_URL: &str = "https://www.googleapis.com/upload/drive/v3/files";
 
@@ -35,6 +37,43 @@ const LOOKUP_BATCH: usize = 10;
 fn folder_cache() -> &'static Mutex<HashMap<String, String>> {
     static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The content token of a Drive file resource (`md5:<md5Checksum>`), if Drive gave one.
+fn md5_token(file: &Value) -> Option<VersionToken> {
+    file.get("md5Checksum")
+        .and_then(|v| v.as_str())
+        .map(|md5| VersionToken(format!("md5:{md5}")))
+}
+
+/// Token of a Drive file resource: its content token, or an unknown token without it.
+fn token_of(file: &Value) -> VersionToken {
+    md5_token(file).unwrap_or_else(unknown_token)
+}
+
+/// What an upload response says was stored. No md5 in it means unknown: the next ENTER refetches.
+fn stored_file(response: &Value) -> StoredFile {
+    StoredFile {
+        id: response
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|id| FileId(id.to_string())),
+        token: md5_token(response),
+    }
+}
+
+/// A token that never equals a recorded one, for a file whose content token Drive did not give.
+fn unknown_token() -> VersionToken {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    VersionToken(format!(
+        "unknown:{nanos}:{}",
+        N.fetch_add(1, Ordering::Relaxed)
+    ))
 }
 
 fn build_client() -> Client {
@@ -151,6 +190,8 @@ impl GoogleDriveBackend {
                         ("q", query),
                         ("spaces", "drive"),
                         ("fields", fields),
+                        // newest first: with same-name duplicates the newest wins (see `newest`)
+                        ("orderBy", "modifiedTime desc"),
                         ("pageSize", "1000"),
                     ])
             })
@@ -182,28 +223,61 @@ impl GoogleDriveBackend {
             .ok_or_else(|| anyhow!("failed to create folder '{name}'"))
     }
 
-    async fn get_or_create_anki_folder(&self) -> Result<String> {
+    /// Id of the first (newest) entry of an ordered listing; warns when there is more than one,
+    /// because Drive allows several files with the same name in one folder.
+    fn newest(files: &[Value], what: &str) -> Option<String> {
+        if files.len() > 1 {
+            tracing::warn!(
+                "Drive has {} entries named {what}; using the newest",
+                files.len()
+            );
+        }
+        files
+            .first()
+            .and_then(|f| f.get("id"))
+            .and_then(|id| id.as_str())
+            .map(str::to_string)
+    }
+
+    /// Find a folder without creating it.
+    async fn find_folder(&self, parent_id: Option<&str>, name: &str) -> Result<Option<String>> {
+        let parent = parent_id
+            .map(|p| format!("'{p}' in parents and "))
+            .unwrap_or_default();
         let query = format!(
-            "name='{}' and mimeType='{FOLDER_MIME}' and trashed=false",
-            q_escape(&self.folder_name)
+            "{parent}name='{}' and mimeType='{FOLDER_MIME}' and trashed=false",
+            q_escape(name)
         );
         let files = self.list(&query, "files(id)").await?;
-        if let Some(id) = files.first().and_then(|f| f.get("id")).and_then(|id| id.as_str()) {
-            return Ok(id.to_string());
+        Ok(Self::newest(&files, name))
+    }
+
+    async fn get_or_create_anki_folder(&self) -> Result<String> {
+        if let Some(id) = self.find_folder(None, &self.folder_name).await? {
+            return Ok(id);
         }
         self.create_folder(&self.folder_name, None).await
     }
 
     async fn get_or_create_subfolder(&self, parent_id: &str, name: &str) -> Result<String> {
-        let query = format!(
-            "'{parent_id}' in parents and name='{}' and mimeType='{FOLDER_MIME}' and trashed=false",
-            q_escape(name)
-        );
-        let files = self.list(&query, "files(id)").await?;
-        if let Some(id) = files.first().and_then(|f| f.get("id")).and_then(|id| id.as_str()) {
-            return Ok(id.to_string());
+        if let Some(id) = self.find_folder(Some(parent_id), name).await? {
+            return Ok(id);
         }
         self.create_folder(name, Some(parent_id)).await
+    }
+
+    /// The user's root folder id if it exists. Side-effect free: never creates the folder (version
+    /// lookups must not write). A missing folder means "no file".
+    async fn find_root_folder_id(&self, user: &str) -> Result<Option<String>> {
+        let key = format!("{user}|{}", self.folder_name);
+        if let Some(id) = folder_cache().lock().unwrap().get(&key) {
+            return Ok(Some(id.clone()));
+        }
+        let found = self.find_folder(None, &self.folder_name).await?;
+        if let Some(id) = &found {
+            folder_cache().lock().unwrap().insert(key, id.clone());
+        }
+        Ok(found)
     }
 
     /// The user's root folder id, cached for the life of the process.
@@ -224,7 +298,9 @@ impl GoogleDriveBackend {
             return Ok(id.clone());
         }
         let root = self.root_folder_id(user).await?;
-        let id = self.get_or_create_subfolder(&root, MEDIA_FOLDER_NAME).await?;
+        let id = self
+            .get_or_create_subfolder(&root, MEDIA_FOLDER_NAME)
+            .await?;
         folder_cache().lock().unwrap().insert(key, id.clone());
         Ok(id)
     }
@@ -244,11 +320,103 @@ impl GoogleDriveBackend {
             q_escape(name)
         );
         let files = self.list(&query, "files(id)").await?;
-        Ok(files
-            .first()
-            .and_then(|f| f.get("id"))
-            .and_then(|id| id.as_str())
-            .map(str::to_string))
+        Ok(Self::newest(&files, name))
+    }
+
+    /// Version token of the file `name` in `folder_id`, or `None` if it does not exist (a trashed
+    /// file counts as missing, like everywhere else here). With same-name duplicates the newest
+    /// is used. The token is the content `md5Checksum` Drive keeps for binary files. If it is ever
+    /// absent the token is unknown: a fresh value that never equals a recorded one, so the cache
+    /// refetches (the safe direction). A time or size guess could look "same" after a change.
+    async fn find_child_version(
+        &self,
+        folder_id: &str,
+        name: &str,
+    ) -> Result<Option<VersionToken>> {
+        let query = format!(
+            "'{folder_id}' in parents and name='{}' and trashed=false",
+            q_escape(name)
+        );
+        let files = self.list(&query, "files(id,md5Checksum)").await?;
+        if files.len() > 1 {
+            tracing::warn!(
+                "Drive has {} files named {name}; using the newest",
+                files.len()
+            );
+        }
+        Ok(files.first().map(token_of))
+    }
+
+    /// Metadata of one file by id (reliable, unlike `files.list`, which can lag behind writes).
+    /// `None` if it does not exist or is in the trash.
+    async fn file_meta(&self, id: &str) -> Result<Option<VersionToken>> {
+        let url = format!("{}/{}", self.files_base_url, id);
+        let response = self
+            .send(|| {
+                self.client
+                    .get(&url)
+                    .headers(self.auth_header())
+                    .query(&[("fields", "id,md5Checksum,trashed")])
+            })
+            .await?;
+        if response.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        let body: Value = Self::check(response, "get file").await?.json().await?;
+        if body.get("trashed").and_then(|t| t.as_bool()) == Some(true) {
+            return Ok(None);
+        }
+        Ok(Some(token_of(&body)))
+    }
+
+    /// The file `name` in `folder_id` with its token: by the recorded id when it still exists,
+    /// otherwise by name (newest wins).
+    async fn resolve(
+        &self,
+        folder_id: &str,
+        name: &str,
+        known: Option<&FileId>,
+    ) -> Result<Option<(String, VersionToken)>> {
+        if let Some(id) = known {
+            if let Some(token) = self.file_meta(&id.0).await? {
+                return Ok(Some((id.0.clone(), token)));
+            }
+        }
+        let query = format!(
+            "'{folder_id}' in parents and name='{}' and trashed=false",
+            q_escape(name)
+        );
+        let files = self.list(&query, "files(id,md5Checksum)").await?;
+        if files.len() > 1 {
+            tracing::warn!(
+                "Drive has {} files named {name}; using the newest",
+                files.len()
+            );
+        }
+        Ok(files.first().and_then(|f| {
+            let id = f.get("id")?.as_str()?.to_string();
+            Some((id, token_of(f)))
+        }))
+    }
+
+    async fn collection_version_async(&self, user: &str) -> Result<Option<VersionToken>> {
+        match self.find_root_folder_id(user).await? {
+            Some(folder_id) => {
+                self.find_child_version(&folder_id, COLLECTION_FILE_NAME)
+                    .await
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn media_index_version_async(&self, user: &str) -> Result<Option<VersionToken>> {
+        match self.find_root_folder_id(user).await? {
+            Some(folder_id) => {
+                self.find_child_version(&folder_id, MEDIA_INDEX_FILE_NAME)
+                    .await
+            }
+            None => Ok(None),
+        }
     }
 
     async fn find_collection_file(&self, folder_id: &str) -> Result<Option<String>> {
@@ -257,7 +425,11 @@ impl GoogleDriveBackend {
 
     /// Resolve file ids for `names` inside `folder_id`, a few names per query. Names that do not
     /// exist are absent from the result.
-    async fn lookup_ids(&self, folder_id: &str, names: &[String]) -> Result<HashMap<String, String>> {
+    async fn lookup_ids(
+        &self,
+        folder_id: &str,
+        names: &[String],
+    ) -> Result<HashMap<String, String>> {
         let mut found = HashMap::new();
         for batch in names.chunks(LOOKUP_BATCH) {
             let clauses: Vec<String> = batch
@@ -273,7 +445,9 @@ impl GoogleDriveBackend {
                     file.get("id").and_then(|v| v.as_str()),
                     file.get("name").and_then(|v| v.as_str()),
                 ) {
-                    found.entry(name.to_string()).or_insert_with(|| id.to_string());
+                    found
+                        .entry(name.to_string())
+                        .or_insert_with(|| id.to_string());
                 }
             }
         }
@@ -317,21 +491,85 @@ impl GoogleDriveBackend {
         file_id: Option<&str>,
         folder_id: &str,
         src: &Path,
-    ) -> Result<()> {
+    ) -> Result<StoredFile> {
         let data = Bytes::from(fs::read(src).await?);
         let metadata = if file_id.is_some() {
             json!({ "name": name })
         } else {
             json!({ "name": name, "parents": [folder_id] })
         };
-        if data.len() <= MULTIPART_MAX {
-            self.upload_multipart(file_id, &metadata, data).await
+        let response = if data.len() <= MULTIPART_MAX {
+            self.upload_multipart(file_id, &metadata, data).await?
         } else {
-            self.upload_resumable(file_id, &metadata, data).await
+            self.upload_resumable(file_id, &metadata, data).await?
+        };
+        Ok(stored_file(&response))
+    }
+
+    /// Upload the collection or the media index: like `upload_file`, plus protection against
+    /// duplicate same-name files. If a create fails (maybe after Drive made the file), look by
+    /// name and update that file instead of creating another. After a create, trash older
+    /// same-name files (best effort).
+    async fn upload_single(
+        &self,
+        name: &str,
+        known: Option<&str>,
+        folder_id: &str,
+        src: &Path,
+    ) -> Result<StoredFile> {
+        if known.is_some() {
+            return self.upload_file(name, known, folder_id, src).await;
+        }
+        match self.upload_file(name, None, folder_id, src).await {
+            Ok(stored) => {
+                self.trash_duplicates(folder_id, name, stored.id.as_ref())
+                    .await;
+                Ok(stored)
+            }
+            Err(first) => match self.find_child(folder_id, name).await {
+                Ok(Some(id)) => self.upload_file(name, Some(&id), folder_id, src).await,
+                _ => Err(first),
+            },
         }
     }
 
-    async fn upload_multipart(&self, file_id: Option<&str>, metadata: &Value, data: Bytes) -> Result<()> {
+    /// Trash same-name files other than `keep`. Best effort: failures are only logged, and the
+    /// read side picks the newest anyway.
+    async fn trash_duplicates(&self, folder_id: &str, name: &str, keep: Option<&FileId>) {
+        let query = format!(
+            "'{folder_id}' in parents and name='{}' and trashed=false",
+            q_escape(name)
+        );
+        let Ok(files) = self.list(&query, "files(id)").await else {
+            return;
+        };
+        let ids = files
+            .iter()
+            .filter_map(|f| f.get("id").and_then(|v| v.as_str()))
+            .filter(|id| keep.is_none_or(|k| k.0 != *id));
+        for id in ids {
+            tracing::warn!("trashing duplicate Drive file {id} named {name}");
+            let url = format!("{}/{}", self.files_base_url, id);
+            let result = self
+                .send(|| {
+                    self.client
+                        .patch(&url)
+                        .headers(self.auth_header())
+                        .json(&json!({ "trashed": true }))
+                })
+                .await;
+            if let Err(e) = result {
+                tracing::warn!("could not trash duplicate {id}: {e}");
+            }
+        }
+    }
+
+    async fn upload_multipart(
+        &self,
+        file_id: Option<&str>,
+        metadata: &Value,
+        data: Bytes,
+    ) -> Result<Value> {
         let boundary = format!("ankicloud{:016x}", rand::random::<u64>());
         let mut body = Vec::with_capacity(data.len() + 512);
         body.extend_from_slice(
@@ -359,16 +597,21 @@ impl GoogleDriveBackend {
                 };
                 request
                     .headers(self.auth_header())
-                    .query(&[("uploadType", "multipart")])
+                    .query(&[("uploadType", "multipart"), ("fields", UPLOAD_FIELDS)])
                     .header(CONTENT_TYPE, content_type.as_str())
                     .body(body.clone())
             })
             .await?;
-        Self::check(response, "multipart upload").await?;
-        Ok(())
+        let response = Self::check(response, "multipart upload").await?;
+        Ok(response.json().await.unwrap_or(Value::Null))
     }
 
-    async fn upload_resumable(&self, file_id: Option<&str>, metadata: &Value, data: Bytes) -> Result<()> {
+    async fn upload_resumable(
+        &self,
+        file_id: Option<&str>,
+        metadata: &Value,
+        data: Bytes,
+    ) -> Result<Value> {
         let total = data.len();
         let url = match file_id {
             Some(id) => format!("{}/{}", self.upload_base_url, id),
@@ -387,7 +630,7 @@ impl GoogleDriveBackend {
                     .headers(self.auth_header())
                     .header("X-Upload-Content-Type", "application/octet-stream")
                     .header("X-Upload-Content-Length", total.to_string())
-                    .query(&[("uploadType", "resumable")])
+                    .query(&[("uploadType", "resumable"), ("fields", UPLOAD_FIELDS)])
                     .json(metadata)
             })
             .await?;
@@ -414,7 +657,7 @@ impl GoogleDriveBackend {
                 })
                 .await?;
             match response.status().as_u16() {
-                200 | 201 => return Ok(()),
+                200 | 201 => return Ok(response.json().await.unwrap_or(Value::Null)),
                 308 => continue,
                 code => {
                     let body = response.text().await.unwrap_or_default();
@@ -462,16 +705,20 @@ impl GoogleDriveBackend {
             Some(file_id) => self.download_database(&file_id, dest, true).await?,
             // Storage is the source of truth: a local copy must not resurrect a collection
             // that is not there (and would be uploaded again on the next commit).
-            None => {
-                for suffix in ["", "-wal", "-shm", "-journal"] {
-                    let mut stale = dest.as_os_str().to_owned();
-                    stale.push(suffix);
-                    match fs::remove_file(PathBuf::from(stale)).await {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e.into()),
-                    }
-                }
+            None => self.remove_local_database(dest).await?,
+        }
+        Ok(())
+    }
+
+    /// Delete a local database and its WAL/SHM/journal sidecars.
+    async fn remove_local_database(&self, dest: &Path) -> Result<()> {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut stale = dest.as_os_str().to_owned();
+            stale.push(suffix);
+            match fs::remove_file(PathBuf::from(stale)).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
             }
         }
         Ok(())
@@ -482,6 +729,7 @@ impl GoogleDriveBackend {
         let file_id = self.find_collection_file(&folder_id).await?;
         self.upload_file(COLLECTION_FILE_NAME, file_id.as_deref(), &folder_id, src)
             .await
+            .map(|_| ())
     }
 
     async fn media_index_fetch_async(&self, user: &str, dest: &Path) -> Result<bool> {
@@ -502,6 +750,70 @@ impl GoogleDriveBackend {
         let file_id = self.find_child(&folder_id, MEDIA_INDEX_FILE_NAME).await?;
         self.upload_file(MEDIA_INDEX_FILE_NAME, file_id.as_deref(), &folder_id, src)
             .await
+            .map(|_| ())
+    }
+
+    /// Fetch a database by recorded id or name. Returns what was fetched, `None` if storage has
+    /// none. The token is the one read *before* the download: if the file changed during it,
+    /// the recorded token is older than the bytes and the next ENTER refetches.
+    async fn fetch_db_versioned(
+        &self,
+        user: &str,
+        name: &str,
+        dest: &Path,
+        known: Option<&FileId>,
+        clean_sidecars: bool,
+    ) -> Result<Option<StoredFile>> {
+        let Some(folder_id) = self.find_root_folder_id(user).await? else {
+            return Ok(None);
+        };
+        let Some((id, before)) = self.resolve(&folder_id, name, known).await? else {
+            return Ok(None);
+        };
+        self.download_database(&id, dest, clean_sidecars).await?;
+        let after = self.file_meta(&id).await?;
+        if after.as_ref() != Some(&before) {
+            tracing::warn!(
+                "{name} changed in Drive during the download; the next request refetches"
+            );
+        }
+        Ok(Some(StoredFile {
+            id: Some(FileId(id)),
+            token: Some(before),
+        }))
+    }
+
+    async fn fetch_versioned_async(
+        &self,
+        user: &str,
+        dest: &Path,
+        known: Option<&FileId>,
+    ) -> Result<Option<StoredFile>> {
+        let fetched = self
+            .fetch_db_versioned(user, COLLECTION_FILE_NAME, dest, known, true)
+            .await?;
+        if fetched.is_none() {
+            // Storage is the source of truth: a local copy must not resurrect a collection
+            // that is not there (and would be uploaded again on the next commit).
+            self.remove_local_database(dest).await?;
+        }
+        Ok(fetched)
+    }
+
+    async fn commit_versioned_async(
+        &self,
+        user: &str,
+        src: &Path,
+        name: &str,
+        known: Option<&FileId>,
+    ) -> Result<StoredFile> {
+        let folder_id = self.root_folder_id(user).await?;
+        let id = match known {
+            Some(id) if self.file_meta(&id.0).await?.is_some() => Some(id.0.clone()),
+            _ => self.find_child(&folder_id, name).await?,
+        };
+        self.upload_single(name, id.as_deref(), &folder_id, src)
+            .await
     }
 
     async fn media_put_many_async(&self, user: &str, files: &[(String, PathBuf)]) -> Result<()> {
@@ -515,7 +827,12 @@ impl GoogleDriveBackend {
         let results: Vec<Result<()>> = stream::iter(files.iter())
             .map(|(name, path)| {
                 let id = existing.get(name).map(String::as_str);
-                self.upload_file(name, id, &folder_id, path)
+                let folder_id = &folder_id;
+                async move {
+                    self.upload_file(name, id, folder_id, path)
+                        .await
+                        .map(|_| ())
+                }
             })
             .buffer_unordered(MEDIA_CONCURRENCY)
             .collect()
@@ -534,16 +851,21 @@ impl GoogleDriveBackend {
         }
         let folder_id = self.media_folder_id(user).await?;
         let ids = self.lookup_ids(&folder_id, names).await?;
-        let missing: Vec<String> = names.iter().filter(|n| !ids.contains_key(*n)).cloned().collect();
+        let missing: Vec<String> = names
+            .iter()
+            .filter(|n| !ids.contains_key(*n))
+            .cloned()
+            .collect();
 
-        let results: Vec<Result<()>> = stream::iter(names.iter().filter_map(|n| ids.get(n).map(|id| (n, id))))
-            .map(|(name, id)| async move {
-                let dest = dest_dir.join(name);
-                self.download_file(id, &dest).await
-            })
-            .buffer_unordered(MEDIA_CONCURRENCY)
-            .collect()
-            .await;
+        let results: Vec<Result<()>> =
+            stream::iter(names.iter().filter_map(|n| ids.get(n).map(|id| (n, id))))
+                .map(|(name, id)| async move {
+                    let dest = dest_dir.join(name);
+                    self.download_file(id, &dest).await
+                })
+                .buffer_unordered(MEDIA_CONCURRENCY)
+                .collect()
+                .await;
         results.into_iter().collect::<Result<Vec<()>>>()?;
         Ok(missing)
     }
@@ -581,7 +903,8 @@ impl GoogleDriveBackend {
     /// Run a media operation; on failure drop the cached folder ids so the next call
     /// re-resolves them (the user may have moved or deleted a folder in Drive).
     fn run<T>(&self, user: &str, fut: impl std::future::Future<Output = Result<T>>) -> Result<T> {
-        let result = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(fut));
+        let result =
+            tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(fut));
         if result.is_err() {
             self.forget_folders(user);
         }
@@ -596,6 +919,65 @@ impl StorageBackend for GoogleDriveBackend {
 
     fn commit(&self, user: &str, src: &Path) -> Result<()> {
         self.run(user, self.commit_async(user, src))
+    }
+
+    fn supports_versions(&self) -> bool {
+        true
+    }
+
+    fn collection_version(&self, user: &str) -> Result<Option<VersionToken>> {
+        self.run(user, self.collection_version_async(user))
+    }
+
+    fn media_index_version(&self, user: &str) -> Result<Option<VersionToken>> {
+        self.run(user, self.media_index_version_async(user))
+    }
+
+    fn fetch_versioned(
+        &self,
+        user: &str,
+        dest: &Path,
+        known: Option<&FileId>,
+    ) -> Result<Option<StoredFile>> {
+        self.run(user, self.fetch_versioned_async(user, dest, known))
+    }
+
+    fn commit_versioned(
+        &self,
+        user: &str,
+        src: &Path,
+        known: Option<&FileId>,
+    ) -> Result<StoredFile> {
+        self.run(
+            user,
+            self.commit_versioned_async(user, src, COLLECTION_FILE_NAME, known),
+        )
+    }
+
+    fn media_index_fetch_versioned(
+        &self,
+        user: &str,
+        dest: &Path,
+        known: Option<&FileId>,
+    ) -> Result<Option<StoredFile>> {
+        // The index is only fetched when there is no live copy; never touch one.
+        let clean = !dest.exists();
+        self.run(
+            user,
+            self.fetch_db_versioned(user, MEDIA_INDEX_FILE_NAME, dest, known, clean),
+        )
+    }
+
+    fn media_index_commit_versioned(
+        &self,
+        user: &str,
+        src: &Path,
+        known: Option<&FileId>,
+    ) -> Result<StoredFile> {
+        self.run(
+            user,
+            self.commit_versioned_async(user, src, MEDIA_INDEX_FILE_NAME, known),
+        )
     }
 
     fn supports_media(&self) -> bool {
@@ -654,7 +1036,10 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let folder_id = backend(&mock_server).get_or_create_anki_folder().await.unwrap();
+        let folder_id = backend(&mock_server)
+            .get_or_create_anki_folder()
+            .await
+            .unwrap();
         assert_eq!(folder_id, "folder-123");
     }
 
@@ -679,6 +1064,115 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(file_id, Some("file-456".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_version_is_the_md5_checksum() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files"))
+            .and(query_param("fields", "files(id,md5Checksum)"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "files": [{ "id": "f1", "md5Checksum": "abc123", "modifiedTime": "2026-11-29T10:00:00Z", "size": "10" }]
+            })))
+            .mount(&server)
+            .await;
+        let version = backend(&server)
+            .find_child_version("folder-1", COLLECTION_FILE_NAME)
+            .await
+            .unwrap();
+        assert_eq!(version, Some(VersionToken("md5:abc123".into())));
+    }
+
+    #[tokio::test]
+    async fn test_missing_md5_gives_an_unknown_token_that_never_matches() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "files": [{ "id": "f1" }]
+            })))
+            .mount(&server)
+            .await;
+        let b = backend(&server);
+        let one = b
+            .find_child_version("folder-1", COLLECTION_FILE_NAME)
+            .await
+            .unwrap();
+        let two = b
+            .find_child_version("folder-1", COLLECTION_FILE_NAME)
+            .await
+            .unwrap();
+        assert!(one.is_some() && two.is_some());
+        assert_ne!(one, two, "an unknown token must force a refetch every time");
+    }
+
+    #[tokio::test]
+    async fn test_duplicates_use_the_newest_first_entry() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files"))
+            .and(query_param("orderBy", "modifiedTime desc"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "files": [{ "id": "new", "md5Checksum": "n" }, { "id": "old", "md5Checksum": "o" }]
+            })))
+            .mount(&server)
+            .await;
+        let b = backend(&server);
+        let v = b
+            .find_child_version("folder-1", COLLECTION_FILE_NAME)
+            .await
+            .unwrap();
+        assert_eq!(v, Some(VersionToken("md5:n".into())));
+        let id = b
+            .find_child("folder-1", COLLECTION_FILE_NAME)
+            .await
+            .unwrap();
+        assert_eq!(id.as_deref(), Some("new"));
+    }
+
+    #[tokio::test]
+    async fn test_version_lookup_with_no_folder_creates_nothing() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "files": [] })))
+            .mount(&server)
+            .await;
+        // any POST (folder creation) would be unmatched and answer 404, failing the call
+        let v = backend(&server)
+            .collection_version_async("nobody-no-folder")
+            .await
+            .unwrap();
+        assert_eq!(v, None);
+        let posts = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .count();
+        assert_eq!(posts, 0);
+    }
+
+    #[tokio::test]
+    async fn test_version_of_a_missing_or_trashed_file_is_none() {
+        let server = MockServer::start().await;
+        // the query excludes trashed files, so Drive returns nothing for them
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files"))
+            .and(wiremock::matchers::query_param_contains(
+                "q",
+                "trashed=false",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "files": [] })))
+            .mount(&server)
+            .await;
+        let version = backend(&server)
+            .find_child_version("folder-1", COLLECTION_FILE_NAME)
+            .await
+            .unwrap();
+        assert_eq!(version, None);
     }
 
     #[tokio::test]
@@ -747,6 +1241,211 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_upload_reports_the_stored_id_and_token() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/upload/drive/v3/files"))
+            .and(query_param("fields", "id,md5Checksum"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"id": "new", "md5Checksum": "abc"})),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("c");
+        std::fs::write(&src, b"x").unwrap();
+        let stored = backend(&server)
+            .upload_file(COLLECTION_FILE_NAME, None, "folder-1", &src)
+            .await
+            .unwrap();
+        assert_eq!(stored.id, Some(FileId("new".into())));
+        assert_eq!(stored.token, Some(VersionToken("md5:abc".into())));
+    }
+
+    #[tokio::test]
+    async fn test_upload_without_md5_in_the_response_has_no_token() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "new"})))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("c");
+        std::fs::write(&src, b"x").unwrap();
+        let stored = backend(&server)
+            .upload_file(COLLECTION_FILE_NAME, None, "folder-1", &src)
+            .await
+            .unwrap();
+        assert_eq!(
+            stored.token, None,
+            "unknown token: the next ENTER refetches"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_failed_create_updates_the_file_that_may_exist_instead_of_creating_another() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/upload/drive/v3/files"))
+            .respond_with(ResponseTemplate::new(400))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // the file exists after all (the create went through before the connection broke)
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"files": [{"id": "made"}]})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/upload/drive/v3/files/made"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"id": "made", "md5Checksum": "m"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("c");
+        std::fs::write(&src, b"x").unwrap();
+        let stored = backend(&server)
+            .upload_single(COLLECTION_FILE_NAME, None, "folder-1", &src)
+            .await
+            .unwrap();
+        assert_eq!(stored.id, Some(FileId("made".into())));
+    }
+
+    #[tokio::test]
+    async fn test_after_a_create_older_same_name_files_are_trashed() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/upload/drive/v3/files"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"id": "new", "md5Checksum": "n"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    json!({"files": [{"id": "new"}, {"id": "dup1"}, {"id": "dup2"}]}),
+                ),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(wiremock::matchers::body_json(json!({"trashed": true})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("c");
+        std::fs::write(&src, b"x").unwrap();
+        backend(&server)
+            .upload_single(COLLECTION_FILE_NAME, None, "folder-1", &src)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_fetch_by_recorded_id_returns_the_token_read_before_the_download() {
+        let server = MockServer::start().await;
+        // first read: md5 "before"; second read (after the download): md5 "after"
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files/f1"))
+            .and(query_param("fields", "id,md5Checksum,trashed"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"id": "f1", "md5Checksum": "before"})),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files/f1"))
+            .and(query_param("fields", "id,md5Checksum,trashed"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"id": "f1", "md5Checksum": "after"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files/f1"))
+            .and(query_param("alt", "media"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"db".to_vec()))
+            .mount(&server)
+            .await;
+        // the root folder exists
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"files": [{"id": "root"}]})),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("collection.anki2");
+        let got = backend(&server)
+            .fetch_versioned_async("by-id-user", &dest, Some(&FileId("f1".into())))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.id, Some(FileId("f1".into())));
+        assert_eq!(got.token, Some(VersionToken("md5:before".into())));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"db");
+    }
+
+    #[tokio::test]
+    async fn test_a_recorded_id_that_is_gone_falls_back_to_the_name() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files/gone"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"files": [{"id": "other", "md5Checksum": "o"}]})),
+            )
+            .mount(&server)
+            .await;
+        let got = backend(&server)
+            .resolve(
+                "folder-1",
+                COLLECTION_FILE_NAME,
+                Some(&FileId("gone".into())),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            got,
+            Some(("other".to_string(), VersionToken("md5:o".into())))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_trashed_recorded_id_counts_as_missing() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files/t1"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"id": "t1", "md5Checksum": "x", "trashed": true})),
+            )
+            .mount(&server)
+            .await;
+        assert_eq!(backend(&server).file_meta("t1").await.unwrap(), None);
+    }
+
+    #[tokio::test]
     async fn test_media_get_many_reports_missing_and_downloads_found() {
         let mock_server = MockServer::start().await;
         // Folder lookups (root + media folder) and the name lookup all hit the list endpoint.
@@ -797,7 +1496,11 @@ mod tests {
         let dest = dir.path().join("collection.anki2");
         std::fs::write(&dest, b"OLDDB").unwrap();
         for suffix in ["-wal", "-shm", "-journal"] {
-            std::fs::write(dir.path().join(format!("collection.anki2{suffix}")), b"stale").unwrap();
+            std::fs::write(
+                dir.path().join(format!("collection.anki2{suffix}")),
+                b"stale",
+            )
+            .unwrap();
         }
 
         backend(&mock_server)
@@ -807,7 +1510,10 @@ mod tests {
 
         assert_eq!(std::fs::read(&dest).unwrap(), b"NEWDB");
         for suffix in ["-wal", "-shm", "-journal"] {
-            assert!(!dir.path().join(format!("collection.anki2{suffix}")).exists());
+            assert!(!dir
+                .path()
+                .join(format!("collection.anki2{suffix}"))
+                .exists());
         }
     }
 
@@ -829,7 +1535,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("collection.anki2");
         for suffix in ["", "-wal", "-shm"] {
-            std::fs::write(dir.path().join(format!("collection.anki2{suffix}")), b"stale").unwrap();
+            std::fs::write(
+                dir.path().join(format!("collection.anki2{suffix}")),
+                b"stale",
+            )
+            .unwrap();
         }
 
         // Drive is the source of truth: a stale local collection must not resurrect.
@@ -859,7 +1569,10 @@ mod tests {
             .await;
 
         backend(&mock_server)
-            .media_delete_many_async("test-user-del", &["a.png".to_string(), "zzz.png".to_string()])
+            .media_delete_many_async(
+                "test-user-del",
+                &["a.png".to_string(), "zzz.png".to_string()],
+            )
             .await
             .unwrap();
     }

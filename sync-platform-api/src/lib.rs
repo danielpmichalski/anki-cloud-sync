@@ -2,12 +2,93 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
+pub mod storage_cache;
+
+pub use storage_cache::FileId;
+pub use storage_cache::StoredFile;
+pub use storage_cache::VersionToken;
+
 pub trait StorageBackend: Send + Sync {
     /// Download the user's collection to `dest` before sync begins.
     fn fetch(&self, user: &str, dest: &Path) -> Result<()>;
 
     /// Upload the user's collection from `src` after sync completes.
     fn commit(&self, user: &str, src: &Path) -> Result<()>;
+
+    // ---- Versions (optional) ------------------------------------------------------------
+    //
+    // Backends that return `true` from `supports_versions` let the server validate its local
+    // working copy against storage (ADR-0015). A backend without versions never leaves the
+    // clean state, which is correct for local disk (working copy and storage are the same
+    // files). Both calls are read-only metadata lookups.
+
+    /// Whether `collection_version` and `media_index_version` are implemented.
+    fn supports_versions(&self) -> bool {
+        false
+    }
+
+    /// Version token of the stored collection, or `None` if storage has no collection.
+    fn collection_version(&self, _user: &str) -> Result<Option<VersionToken>> {
+        Ok(None)
+    }
+
+    /// Version token of the stored media index, or `None` if storage has none.
+    fn media_index_version(&self, _user: &str) -> Result<Option<VersionToken>> {
+        Ok(None)
+    }
+
+    // ---- Versioned transfers (optional) ---------------------------------------------------
+    //
+    // Same as `fetch`/`commit`/`media_index_fetch`/`media_index_commit`, but they report what
+    // storage holds afterwards, so the cache records a token that belongs to the bytes that
+    // actually moved (ADR-0015). `known` is the `FileId` recorded last time: backends use it
+    // to address the file directly instead of searching by name. The defaults call the plain
+    // methods and report an unknown token, which makes the next ENTER refetch (safe).
+
+    /// `fetch`, returning what was fetched, or `None` if storage has no collection.
+    fn fetch_versioned(
+        &self,
+        user: &str,
+        dest: &Path,
+        _known: Option<&FileId>,
+    ) -> Result<Option<StoredFile>> {
+        self.fetch(user, dest)?;
+        Ok(Some(StoredFile::unknown()))
+    }
+
+    /// `commit`, returning the stored file and the token of the bytes just uploaded.
+    fn commit_versioned(
+        &self,
+        user: &str,
+        src: &Path,
+        _known: Option<&FileId>,
+    ) -> Result<StoredFile> {
+        self.commit(user, src)?;
+        Ok(StoredFile::unknown())
+    }
+
+    /// `media_index_fetch`, returning what was fetched, or `None` if storage has no index.
+    fn media_index_fetch_versioned(
+        &self,
+        user: &str,
+        dest: &Path,
+        _known: Option<&FileId>,
+    ) -> Result<Option<StoredFile>> {
+        Ok(self
+            .media_index_fetch(user, dest)?
+            .then(StoredFile::unknown))
+    }
+
+    /// `media_index_commit`, returning the stored file and the token of the bytes uploaded.
+    fn media_index_commit_versioned(
+        &self,
+        user: &str,
+        src: &Path,
+        _known: Option<&FileId>,
+    ) -> Result<StoredFile> {
+        self.media_index_commit(user, src)?;
+        Ok(StoredFile::unknown())
+    }
 
     // ---- Media (optional) ---------------------------------------------------------------
     //
@@ -39,7 +120,12 @@ pub trait StorageBackend: Send + Sync {
 
     /// Download media files into `dest_dir`, one file per name. Returns the names that do
     /// not exist in storage.
-    fn media_get_many(&self, _user: &str, names: &[String], _dest_dir: &Path) -> Result<Vec<String>> {
+    fn media_get_many(
+        &self,
+        _user: &str,
+        names: &[String],
+        _dest_dir: &Path,
+    ) -> Result<Vec<String>> {
         Ok(names.to_vec())
     }
 
