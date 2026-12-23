@@ -403,11 +403,27 @@ mod tests {
         VersionToken(s.into())
     }
 
-    /// The machine file, parsed.
+    /// Every event name of the machine file. A new event in the file makes `event_for` panic.
+    const EVENTS: [&str; 9] = [
+        "ENTER",
+        "ENTER_FAILED",
+        "BEGIN_WRITE",
+        "LOCAL_COMMIT",
+        "ROLLBACK",
+        "PUSH_OK",
+        "PUSH_FAILED",
+        "FETCH_OK",
+        "FETCH_FAILED",
+    ];
+
+    /// The machine file, parsed. It lives in the repo's `docs/`, so these tests need the full
+    /// checkout (not a packaged crate); a missing file is a hard failure, never a silent skip.
     fn spec() -> Value {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../docs/state-machines/storage-cache.machine.json");
-        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+        let bytes = fs::read(&path)
+            .unwrap_or_else(|e| panic!("machine file {} unreadable: {e}", path.display()));
+        serde_json::from_slice(&bytes).expect("machine file is not valid JSON")
     }
 
     fn state_of(name: &str) -> Option<State> {
@@ -504,26 +520,13 @@ mod tests {
     }
 
     /// Every (state, event, case) of the machine file gives the same transition in code, and
-    /// every event the file lists as ignored is ignored.
+    /// every event the file lists as ignored is ignored. Targets, ids, actions and `reenter`
+    /// entry actions are compared; `meta.invariants` are checked only by `scripts/fsm.mjs`.
     #[test]
     fn code_matches_the_machine_file() {
         let spec = spec();
-        let all_cases: Vec<Value> = ["none", "t1"]
-            .iter()
-            .flat_map(|r| ["missing", "t1", "t2"].map(|s| serde_json::json!([r, s])))
-            .collect();
-        let events = [
-            "ENTER",
-            "ENTER_FAILED",
-            "BEGIN_WRITE",
-            "LOCAL_COMMIT",
-            "ROLLBACK",
-            "PUSH_OK",
-            "PUSH_FAILED",
-            "FETCH_OK",
-            "FETCH_FAILED",
-        ];
         let mut checked = 0;
+        let mut want_checked = 0;
         for (name, node) in spec["states"].as_object().unwrap() {
             let Some(state) = state_of(name) else {
                 continue;
@@ -532,7 +535,10 @@ mod tests {
                 .as_array()
                 .cloned()
                 .unwrap_or_else(|| vec![serde_json::json!(["none", "missing"])]);
-            for event in events {
+            for event in EVENTS {
+                if node["on"].get(event).is_some() {
+                    want_checked += cases.len();
+                }
                 let ignored = node["meta"]["ignores"].get(event).is_some();
                 assert_eq!(
                     ignored,
@@ -560,26 +566,15 @@ mod tests {
                 }
             }
         }
-        // The spec has 20 transitions; ENTER ones fan out per case.
-        assert!(checked >= 20, "only {checked} transitions compared");
-        assert!(all_cases.len() == 6);
+        // Every (state, event, case) the file defines was compared, none skipped.
+        assert_eq!(checked, want_checked, "compared vs defined transitions");
+        assert!(checked > 0);
     }
 
     #[test]
     fn every_transition_id_in_the_file_is_reachable_in_code() {
         let spec = spec();
         let mut seen = std::collections::BTreeSet::new();
-        let events = [
-            "ENTER",
-            "ENTER_FAILED",
-            "BEGIN_WRITE",
-            "LOCAL_COMMIT",
-            "ROLLBACK",
-            "PUSH_OK",
-            "PUSH_FAILED",
-            "FETCH_OK",
-            "FETCH_FAILED",
-        ];
         for state in [
             State::Absent,
             State::Clean,
@@ -587,7 +582,7 @@ mod tests {
             State::Dirty,
             State::Stale,
         ] {
-            for event in events {
+            for event in EVENTS {
                 for rec in [None, Some(tok("t1"))] {
                     for sto in [None, Some(tok("t1")), Some(tok("t2"))] {
                         if let Some(s) = step(state, rec.as_ref(), &event_for(event, &sto)) {
@@ -678,6 +673,98 @@ mod tests {
         )
         .unwrap();
         assert_eq!(action_names(&s.actions), vec!["fetchStorage"]);
+    }
+
+    /// (state, recorded token, event) -> (target, action names, transition ids)
+    fn run_step(
+        state: State,
+        rec: Option<&str>,
+        event: Event,
+    ) -> (State, Vec<&'static str>, Vec<&'static str>) {
+        let rec = rec.map(tok);
+        let s = step(state, rec.as_ref(), &event).expect("the machine handles this event");
+        (s.to, action_names(&s.actions), s.ids)
+    }
+
+    #[test]
+    fn stale_enter_same_moved_and_gone() {
+        // storage is back at the recorded version: the local copy is good
+        let (to, actions, ids) = run_step(State::Stale, Some("t1"), Event::Enter(Some(tok("t1"))));
+        assert_eq!(
+            (to, actions, ids),
+            (State::Clean, vec![], vec!["sc.stale.enter.same"])
+        );
+        // moved again: fetch again (re-entry runs the entry action)
+        let (to, actions, _) = run_step(State::Stale, Some("t1"), Event::Enter(Some(tok("t2"))));
+        assert_eq!((to, actions), (State::Stale, vec!["fetchStorage"]));
+        // storage lost the file: nothing to fetch, forget everything
+        let (to, actions, _) = run_step(State::Stale, Some("t1"), Event::Enter(None));
+        assert_eq!(
+            (to, actions),
+            (State::Absent, vec!["removeLocalFiles", "clearState"])
+        );
+    }
+
+    #[test]
+    fn clean_enter_gone_is_the_destructive_path() {
+        let (to, actions, ids) = run_step(State::Clean, Some("t1"), Event::Enter(None));
+        assert_eq!(to, State::Absent);
+        assert_eq!(
+            actions,
+            vec!["dropHandle", "removeLocalFiles", "clearState"]
+        );
+        assert_eq!(ids, vec!["sc.clean.enter.gone"]);
+        // only a *recorded* token can be gone: with nothing recorded, an empty storage is "same"
+        let (to, actions, _) = run_step(State::Clean, None, Event::Enter(None));
+        assert_eq!((to, actions), (State::Clean, vec![]));
+    }
+
+    #[test]
+    fn dirty_enter_gone_keeps_a_copy_before_removing() {
+        let (to, actions, ids) = run_step(State::Dirty, Some("t1"), Event::Enter(None));
+        assert_eq!(to, State::Absent);
+        assert_eq!(
+            actions,
+            vec!["keepConflictCopy", "removeLocalFiles", "clearState"]
+        );
+        assert_eq!(ids, vec!["sc.dirty.enter.gone", "sc.conflict.gone"]);
+    }
+
+    #[test]
+    fn a_failed_push_stays_dirty_and_a_rollback_clears_the_flag() {
+        let (to, actions, _) = run_step(State::Dirty, Some("t1"), Event::PushFailed);
+        assert_eq!((to, actions), (State::Dirty, vec!["logError"]));
+        let (to, actions, _) = run_step(State::Writing, Some("t1"), Event::Rollback);
+        assert_eq!(
+            (to, actions),
+            (State::Clean, vec!["dropHandle", "clearDirty"])
+        );
+        // a rollback record ends up clean
+        let mut rec = Record {
+            token: Some(tok("t1")),
+            file_id: None,
+            dirty: true,
+        };
+        let s = step(State::Writing, rec.token.as_ref(), &Event::Rollback).unwrap();
+        rec.apply(&s, &Event::Rollback, None);
+        assert!(!rec.dirty);
+        assert_eq!(rec.token, Some(tok("t1")));
+    }
+
+    #[test]
+    fn a_record_without_optional_fields_still_reads() {
+        // `file_id` was added later: older state files do not have it
+        let r: Record = serde_json::from_str(r#"{"token":"t1","dirty":true}"#).unwrap();
+        assert_eq!(
+            r,
+            Record {
+                token: Some(tok("t1")),
+                file_id: None,
+                dirty: true
+            }
+        );
+        // `dirty` is the safety flag: a record that omits it is rejected, not read as clean
+        assert!(serde_json::from_str::<Record>(r#"{"token":"t1"}"#).is_err());
     }
 
     #[test]

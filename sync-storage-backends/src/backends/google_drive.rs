@@ -1156,7 +1156,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_version_of_a_missing_or_trashed_file_is_none() {
+    async fn test_version_lookup_excludes_trashed_files_and_gives_none_when_empty() {
         let server = MockServer::start().await;
         // the query excludes trashed files, so Drive returns nothing for them
         Mock::given(method("GET"))
@@ -1173,6 +1173,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(version, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_the_public_version_methods_work_and_are_advertised() {
+        let server = MockServer::start().await;
+        // folder lookup, then the file lookup: both are `files.list`; one body answers both
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "files": [{ "id": "x", "md5Checksum": "abc" }]
+            })))
+            .mount(&server)
+            .await;
+        let b = backend(&server);
+        assert!(StorageBackend::supports_versions(&b));
+        assert_eq!(
+            StorageBackend::collection_version(&b, "u").unwrap(),
+            Some(VersionToken("md5:abc".into()))
+        );
+        assert_eq!(
+            StorageBackend::media_index_version(&b, "u").unwrap(),
+            Some(VersionToken("md5:abc".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_failed_version_lookup_is_an_error_not_none() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        // `None` would mean "storage has no file" and delete the local copy
+        let r = backend(&server)
+            .find_child_version("folder-1", COLLECTION_FILE_NAME)
+            .await;
+        assert!(r.is_err());
+        let r = backend(&server).collection_version_async("u").await;
+        assert!(r.is_err());
     }
 
     #[tokio::test]

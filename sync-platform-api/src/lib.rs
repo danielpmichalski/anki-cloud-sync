@@ -18,9 +18,11 @@ pub trait StorageBackend: Send + Sync {
     // ---- Versions (optional) ------------------------------------------------------------
     //
     // Backends that return `true` from `supports_versions` let the server validate its local
-    // working copy against storage (ADR-0015). A backend without versions never leaves the
-    // clean state, which is correct for local disk (working copy and storage are the same
-    // files). Both calls are read-only metadata lookups.
+    // working copy against storage (ADR-0015). A backend without versions is never validated
+    // against storage: the cache trusts its local copy (legacy behaviour), which is correct for
+    // local disk, where working copy and storage are the same files. Callers MUST check
+    // `supports_versions()` before calling the two lookups below. Both are read-only metadata
+    // lookups.
 
     /// Whether `collection_version` and `media_index_version` are implemented.
     fn supports_versions(&self) -> bool {
@@ -28,13 +30,16 @@ pub trait StorageBackend: Send + Sync {
     }
 
     /// Version token of the stored collection, or `None` if storage has no collection.
+    /// The default errors: `None` would mean "storage has no file", which the cache acts on
+    /// (deletes the local copy), so an unversioned backend must never answer it.
     fn collection_version(&self, _user: &str) -> Result<Option<VersionToken>> {
-        Ok(None)
+        Err(anyhow::anyhow!("this backend does not support versions"))
     }
 
     /// Version token of the stored media index, or `None` if storage has none.
+    /// The default errors, for the same reason as `collection_version`.
     fn media_index_version(&self, _user: &str) -> Result<Option<VersionToken>> {
-        Ok(None)
+        Err(anyhow::anyhow!("this backend does not support versions"))
     }
 
     // ---- Versioned transfers (optional) ---------------------------------------------------
