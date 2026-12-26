@@ -13,6 +13,9 @@
 //   anki-cloud/api/src/routes/upload.ts     request body cap (largest file + multipart overhead)
 //   anki-cloud/api/src/routes/media.ts      SVG_MAX_BYTES, OpenAPI mimeType list, 413 text
 //   anki-cloud/api/src/lib/__tests__/media.test.ts   allowed MIME list
+//   anki-cloud/api/src/lib/remote-media/index.ts     download cap for imports from a URL (largest file)
+//   anki-cloud/api/src/lib/remote-media/file-type.ts  types -> extensions, byte sniffing
+//   anki-cloud/api/src/lib/__tests__/remote-media/file-type.test.ts   sniffing samples
 //   sync-storage-server/src/sidecar.rs      DefaultBodyLimit on the media route
 //   anki-cloud/docs (API reference, mcp-integration.md) and the MCP tool descriptions
 
